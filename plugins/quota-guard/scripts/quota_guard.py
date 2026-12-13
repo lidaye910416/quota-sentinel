@@ -59,26 +59,12 @@ def load_settings():
 
 
 def plugin_data_dir():
-    """插件私有数据目录：状态文件、心跳、pid 都放这里。
+    """插件数据目录：状态文件、心跳、pid、快照都放这里。
 
-    Claude Code 会注入 CLAUDE_PLUGIN_DATA（形如 ~/.claude/plugins/data/<插件>-<市场>），
-    hook 与后台刷新进程都从它派生，因此两者的读写落在同一处。
-    """
-    base = os.environ.get("CLAUDE_PLUGIN_DATA")
-    if not base:
-        base = os.path.join(os.path.expanduser("~"), ".claude", "plugin-data", "quota-guard")
-    try:
-        os.makedirs(base, exist_ok=True)
-    except Exception:
-        pass
-    return base
-
-
-def snapshot_dir():
-    """快照目录：固定路径，不跟随 CLAUDE_PLUGIN_DATA。
-
-    快照要被 claude-hud 通过配置里的字面路径读到，那个路径不带市场名，
-    所以这里必须写死同一个位置，否则两边各写各的，状态栏永远读不到。
+    固定路径，不跟 CLAUDE_PLUGIN_DATA 走。原因有两个：
+    - 快照要靠配置里的字面路径被 claude-hud 读到，那个路径不带市场名；
+    - 手动跑 --check / statusline 时环境里没有 CLAUDE_PLUGIN_DATA，
+      跟着它走会写到另一个目录，读不到 hook 写的状态。
     """
     base = os.path.join(os.path.expanduser("~"), ".claude", "plugin-data", "quota-guard")
     try:
@@ -547,7 +533,7 @@ def snapshot_path():
     override = os.environ.get("QUOTA_GUARD_SNAPSHOT_PATH")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    return os.path.join(snapshot_dir(), "usage-snapshot.json")
+    return os.path.join(plugin_data_dir(), "usage-snapshot.json")
 
 
 def write_snapshot(info):
@@ -730,7 +716,28 @@ def check_command():
     else:
         print("  周限额剩余：接口未提供")
     write_snapshot(info)
+    print_registered_tasks()
     return 0
+
+
+def print_registered_tasks():
+    """列出本插件已登记的定时任务。
+
+    命令说明里承诺了「已登记的配额恢复定时任务」，这里把它兑现。
+    只列本插件的；别的插件或用户自己登记的任务不关我们的事。
+
+    任务文件在项目根下。手动跑 --check 时 cwd 未必是项目根，
+    所以先看 state 里记住的项目根，找不到再退回 cwd。
+    """
+    root = read_state().get("project_root") or project_root_from_hook({})
+    path = tasks_file(root)
+    tasks = [t for t in read_tasks(path) if isinstance(t, dict) and t.get("plugin") == PLUGIN_NAME]
+    if not tasks:
+        return
+    print("  已登记的定时任务：")
+    for task in tasks:
+        cron = task.get("cron") or "?"
+        print("    %s（cron %s）" % (task.get("id") or "?", cron))
 
 
 def build_prompt(info, remaining, reset_text):
@@ -872,12 +879,19 @@ def main():
         "last_weekly_reset_at": info.get("weekly_reset_at"),
         "last_label": info.get("label"),
         "last_error": None,
+        "project_root": project_root,
     })
     write_state(state)
     write_snapshot(info)
 
     near_limit = remaining <= threshold or info.get("exhausted")
     if not near_limit:
+        # 额度已恢复，之前登记的任务不再有意义——清掉记录，
+        # 否则 state 里一直留着过期的 task_id，看着像还有任务在跑。
+        if state.get("task_id"):
+            state.pop("task_id", None)
+            state.pop("task_cron", None)
+            write_state(state)
         return 0
 
     if not reset_at:

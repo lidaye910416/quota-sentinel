@@ -78,11 +78,29 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 
 **代价**：状态栏槽位全局唯一，切过去后 claude-hud 失效，模型、上下文、git、工具等信息不再显示。想切回就把备份里的 `statusLine` 抄回去。
 
+#### 8. 手动命令读不到 hook 写的状态（中）
+
+`plugin_data_dir()` 跟着 `CLAUDE_PLUGIN_DATA` 走，但手动跑 `--check` / `--statusline` 时环境里没有这个变量，于是读写的是另一个目录。后果是手动命令读不到 hook 写的状态，`--check` 里承诺的「已登记的配额恢复定时任务」列不出来。
+
+**修复**：插件数据目录统一用固定路径 `~/.claude/plugin-data/quota-guard/`，不再跟 `CLAUDE_PLUGIN_DATA` 走。hook、后台刷新进程、手动命令读写的是同一份文件。
+
+#### 9. 额度恢复后 state 里留着过期的 task_id（中）
+
+额度回到正常后 `state.json` 里的 `task_id` / `task_cron` 从不清理，看着像还有任务在跑。
+
+**修复**：额度恢复时清掉这两个字段。
+
+#### 10. 命令说明承诺了「已登记的定时任务」但没实现（低）
+
+`commands/quota.md` 的描述里写了「以及已登记的配额恢复定时任务」，v2.0 的 `--check` 并不输出。
+
+**修复**：`--check` 增加任务列表，只列本插件登记的任务（别的插件和用户自己的任务不关我们的事）。项目根从 `state.json` 里取，找不到再退回 cwd。
+
 ### 三、改动的已有文件
 
 | 文件 | 改动 |
 | --- | --- |
-| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `snapshot_dir` / `_reset_hint`；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离；状态栏输出改显示剩余额度与倒计时 |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks`；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改显示剩余额度与倒计时 |
 | `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
 | `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
 | `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |
@@ -104,6 +122,10 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 | Kimi 比例字段 | 构造只有 `usages` 的响应 | 通过，5h 剩余 77%、周剩余 44% |
 | Kimi 非法数字 | 构造 `limit: "invalid"` | 通过，不抛未捕获异常 |
 | 真实配额查询 | `python3 scripts/quota_guard.py --check` | 通过，MiniMax 5h 剩余 83%、周剩余 42% |
+| 任务列表 | 造两个任务（本插件的 + 别人的），跑 `--check` | 通过，只列本插件的任务 |
+| 子目录也能找到任务 | 在插件子目录跑 `--check` | 通过，项目根从 state 取 |
+| 过期 task_id 清理 | state 里有 task_id，跑一次额度正常的 hook | 通过，task_id / task_cron 被清掉 |
+| 多 session 一致 | 两个进程并行跑状态栏脚本 | 通过，输出完全相同 |
 
 ### 五、还没做的
 
