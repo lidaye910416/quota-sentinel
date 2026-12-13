@@ -489,6 +489,86 @@ def upsert_task(project_root, session_id, cron, prompt):
     return "failed", None
 
 
+def _session_tasks(state):
+    """state 里按会话记录的任务表。多个 session 共用一份 state，得按会话分开记，
+    否则一个会话登记的任务会被另一个会话覆盖，撤销时找错对象。"""
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict):
+        tasks = {}
+        state["tasks"] = tasks
+    return tasks
+
+
+def _session_task(state, session_id):
+    """本会话登记的任务记录，没有就返回 None。"""
+    if not session_id:
+        return None
+    entry = _session_tasks(state).get(session_id)
+    return entry if isinstance(entry, dict) else None
+
+
+def _remember_session_task(state, session_id, task_id, cron):
+    if not session_id:
+        return
+    _session_tasks(state)[session_id] = {"id": task_id, "cron": cron}
+
+
+def _forget_session_task(state, session_id):
+    if not session_id:
+        return
+    _session_tasks(state).pop(session_id, None)
+
+
+def _prune_session_tasks(state, project_root):
+    """清掉 state 里那些任务文件里已经不存在的记录。
+
+    任务被 Claude Code 触发后会自动从文件里删掉，state 里的记录就成了过期的，
+    留着会让撤销逻辑去找一个不存在的任务。
+    """
+    tasks = _session_tasks(state)
+    if not tasks:
+        return False
+    alive = set(t.get("id") for t in read_tasks(tasks_file(project_root))
+                if isinstance(t, dict))
+    stale = [sid for sid, entry in tasks.items()
+             if isinstance(entry, dict) and entry.get("id") not in alive]
+    for sid in stale:
+        tasks.pop(sid, None)
+    return bool(stale)
+
+
+def withdraw_task(project_root, session_id, task_id):
+    """撤销本会话登记的提醒任务，返回是否真的删掉了。
+
+    只删自己登记的：id 要匹配，且 createdBySessionId 等于本会话。
+    没有 owner 的任务不删——那是别处登记的，动了是越权。
+    """
+    path = tasks_file(project_root)
+    for _ in range(5):
+        if lock_is_held(path):
+            time.sleep(0.3)
+            continue
+        tasks = read_tasks(path)
+        keep = []
+        removed = False
+        for task in tasks:
+            if (isinstance(task, dict) and task.get("id") == task_id
+                    and task.get("plugin") == PLUGIN_NAME
+                    and task.get("createdBySessionId") == session_id):
+                removed = True
+                continue
+            keep.append(task)
+        if not removed:
+            return False
+        try:
+            write_tasks(path, keep)
+        except Exception:
+            time.sleep(0.3)
+            continue
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- 主流程
 
 
@@ -965,6 +1045,8 @@ def main():
 
     state = read_state()
     now = time.time()
+    if _prune_session_tasks(state, project_root):
+        write_state(state)
     interval = float(os.environ.get("QUOTA_GUARD_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
     threshold = float(os.environ.get("QUOTA_GUARD_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
 
@@ -1001,11 +1083,12 @@ def main():
 
     near_limit = remaining <= threshold or info.get("exhausted")
     if not near_limit:
-        # 额度已恢复，之前登记的任务不再有意义——清掉记录，
-        # 否则 state 里一直留着过期的 task_id，看着像还有任务在跑。
-        if state.get("task_id"):
-            state.pop("task_id", None)
-            state.pop("task_cron", None)
+        # 额度已恢复：撤销本会话登记的提醒任务，并清掉 state 里的记录。
+        # 不撤销的话，那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
+        mine = _session_task(state, session_id)
+        if mine:
+            withdraw_task(project_root, session_id, mine.get("id"))
+            _forget_session_task(state, session_id)
             write_state(state)
         return 0
 
@@ -1025,8 +1108,7 @@ def main():
     prompt = build_prompt(info, remaining, format_reset(info))
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
     if action == "created":
-        state["task_id"] = task_id
-        state["task_cron"] = cron
+        _remember_session_task(state, session_id, task_id, cron)
         write_state(state)
         message = (
             "%s 5 小时限额接近耗尽：%s。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"

@@ -157,7 +157,35 @@ seconds in addition to event-driven updates"。
 状态栏末尾标出快照年龄，超过 2 分钟标黄、超过 5 分钟标红——数字旧了要看得出来，
 别让人以为是实时值。
 
-#### 16. 状态栏加了进度条（用户要求）
+#### 16. 额度恢复后不撤销提醒任务，而且任务记录被别的会话覆盖（中）
+
+用户问「能不能根据配额状态自动开启定时任务」时实测出来的两个缺陷：
+
+**其一：额度恢复后，本会话登记的提醒任务不会被撤销。**
+`upsert_task` 只在「需要登记新任务」时才被调用，额度恢复正常时直接 return。
+那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
+
+**修复**：新增 `withdraw_task()`，额度恢复时撤销本会话的任务并清掉 state 记录。
+
+**其二：state 里的 `task_id` 是全局单份的，多会话共用。**
+两个 session 各登记一个任务，后一个会覆盖前一个的记录；一个会话恢复时按记录去撤销，
+会找错对象（撤不掉自己的，还可能误动别人的）。实测两个会话 A、B 各登记一个，
+A 恢复后两个任务都还在。
+
+**修复**：state 里的任务记录改成按会话存 `state["tasks"][session_id] = {id, cron}`，
+撤销时只动本会话的（`createdBySessionId` 必须等于本会话才删）。
+另外加了 `_prune_session_tasks()`：任务被 Claude Code 触发后会自动从文件里删掉，
+state 里的记录就成了过期的，留着会让撤销逻辑去找一个不存在的任务。
+
+**修复后的实测**：
+- 额度充裕 → 不登记（符合无感设计）
+- 额度接近耗尽 → 自动登记，cron 落在恢复时刻，附带提醒用户
+- 同一会话重复触发 → 幂等，任务数保持 1
+- 额度恢复 → 本会话的任务被撤销
+- 两个会话各登记一个，A 恢复 → 只撤 A，B 保留
+- 完整生命周期：登记 → 撤销 → 再登记 → 再撤销，每一步都干净
+
+#### 17. 状态栏加了进度条（用户要求）
 
 原来只显示「5h 剩 92%」这样的数字，看不出消耗了多少。加一条进度条，填充部分 = 已消耗的额度：
 
@@ -167,7 +195,7 @@ seconds in addition to event-driven updates"。
 
 颜色随用量变：低于 50% 绿色，过半黄色，80% 以上红色（跟登记定时任务的阈值一致）。
 
-#### 17. 关于「配额数字与真实消耗对不上」的调研
+#### 18. 关于「配额数字与真实消耗对不上」的调研
 
 用户反馈状态栏的 5h 数字与真实消耗差距很大，怀疑拿不到真实 token 消耗。查证结果：
 
@@ -198,7 +226,7 @@ seconds in addition to event-driven updates"。
 
 | 文件 | 改动 |
 | --- | --- |
-| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar`；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar` / `withdraw_task`；任务记录改为按会话存；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
 | `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
 | `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
 | `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |
