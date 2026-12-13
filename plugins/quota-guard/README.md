@@ -22,20 +22,23 @@ Claude Code 在第三方套餐（MiniMax 编程套餐 / 智谱 GLM / Kimi For Co
 {
   "statusLine": {
     "type": "command",
-    "command": "bash \"/绝对路径/plugins/quota-guard/scripts/statusline.sh\""
+    "command": "bash \"/绝对路径/plugins/quota-guard/scripts/statusline.sh\"",
+    "refreshInterval": 60
   }
 }
 ```
 
 必须写**绝对路径**：`${CLAUDE_PLUGIN_ROOT}` 只在插件自己的 settings.json 提供的命令里可用，用户 settings.json 里引用它不会展开。
 
+`refreshInterval`（秒）让状态栏定时重跑。Claude Code 默认只在会话有新动静（发消息、/compact、模式切换）时重绘状态栏，挂机不动的 session 会一直显示旧数字——加上它，倒计时和配额才会自己走。
+
 效果：
 
 ```
-配额 5h 剩 73% (21m) | 1周 剩 41% (4d17h)
+配额 5h █░░░░░░░░░ 8% (4h44m) | 1周 ██████░░░░ 62% (4d16h)
 ```
 
-显示的是**剩余**额度，括号里是恢复倒计时。5 小时桶剩不到 20% 时整行变红，跟插件登记定时任务的阈值一致。
+进度条的填充部分是**已消耗**的额度，后面跟已用百分比，括号里是恢复倒计时。颜色随用量变化：低于 50% 绿色，过半黄色，80% 以上红色（跟插件登记定时任务的阈值一致）。
 
 脚本只读本地快照、不联网，界面刷新不会卡顿。
 

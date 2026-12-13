@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -612,6 +613,18 @@ def refresh_loop():
     """
     interval = float(os.environ.get("QUOTA_GUARD_REFRESH_INTERVAL", DEFAULT_REFRESH_INTERVAL))
     idle_timeout = float(os.environ.get("QUOTA_GUARD_REFRESH_IDLE_TIMEOUT", DEFAULT_REFRESH_IDLE_TIMEOUT))
+    # 独占一个运行锁：多个 session 同时启动时，可能有多个刷新进程被拉起来。
+    # O_EXCL 保证只有一个能拿到锁，其余立刻退出——否则几个进程一起打配额接口，
+    # 白白多花配额还抢同一个快照文件。
+    run_lock = refresher_pid_path() + ".run"
+    try:
+        lock_fd = os.open(run_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(lock_fd)
+    except FileExistsError:
+        sys.stderr.write("%s 已有刷新进程在跑，本进程退出\n" % MARKER)
+        return 0
+    except Exception:
+        pass
     # 自己登记 pid：手动起这个进程时也要能被下次 hook 认出来，
     # 否则 hook 看到旧 pid 已死会再拉一个，变成两个刷新进程。
     try:
@@ -619,11 +632,30 @@ def refresh_loop():
             fh.write(str(os.getpid()))
     except Exception:
         pass
+
+    # 进程被杀时锁文件会留下，下次就再也起不来。退出时清掉。
+    def _cleanup(*_args):
+        for path in (refresher_pid_path(), run_lock):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        os._exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _cleanup)
+        except Exception:
+            pass
     while True:
         if idle_seconds() > idle_timeout:
             sys.stderr.write("%s 长时间空闲，后台刷新进程退出\n" % MARKER)
             try:
                 os.remove(refresher_pid_path())
+            except Exception:
+                pass
+            try:
+                os.remove(run_lock)
             except Exception:
                 pass
             return 0
@@ -657,8 +689,8 @@ def statusline_command():
     statusLine 每次刷新界面都会执行，不能在这里发网络请求；
     数据由 hook 定期写入快照文件。
 
-    显示剩余额度（不是已用），额度紧张时用颜色标出来——
-    状态栏是给人快速判断「还剩多少」用的，显示已用百分比要反过来算，容易看错。
+    每个窗口画一条进度条，填充部分 = 已消耗的额度，配上已用百分比。
+    光看「剩 92%」不容易判断消耗了多少，条形一眼能看出用了多少。
     """
     path = snapshot_path()
     try:
@@ -674,15 +706,36 @@ def statusline_command():
         return 0
     chunks = []
     if five_used is not None:
-        chunks.append("5h 剩 %.0f%%%s" % (100.0 - five_used, _reset_hint(five.get("resets_at"))))
+        chunks.append("5h %s %.0f%%%s" % (
+            _bar(five_used), five_used, _reset_hint(five.get("resets_at"))))
     if seven_used is not None:
-        chunks.append("1周 剩 %.0f%%%s" % (100.0 - seven_used, _reset_hint(seven.get("resets_at"))))
-    line = "配额 " + " | ".join(chunks)
-    # 5 小时桶剩不到 20% 时标红，跟插件登记定时任务的阈值一致。
-    if five_used is not None and five_used >= 80:
-        line = "\033[31m" + line + "\033[0m"
-    print(line)
+        chunks.append("1周 %s %.0f%%%s" % (
+            _bar(seven_used), seven_used, _reset_hint(seven.get("resets_at"))))
+    print("配额 " + " | ".join(chunks))
     return 0
+
+
+BAR_WIDTH = 10
+
+
+def _bar(used_percent):
+    """画一条进度条：填充部分 = 已消耗的额度，按用量着色。
+
+    用量低时绿色，接近上限变黄，接近耗尽变红——颜色本身就是一眼能看的信号。
+    """
+    try:
+        used = float(used_percent)
+    except (TypeError, ValueError):
+        return ""
+    used = max(0.0, min(100.0, used))
+    filled = int(round(used / 100.0 * BAR_WIDTH))
+    if used >= 80.0:
+        color = "\033[31m"   # 红：接近耗尽
+    elif used >= 50.0:
+        color = "\033[33m"   # 黄：过半
+    else:
+        color = "\033[32m"   # 绿：宽裕
+    return "%s%s%s%s" % (color, "█" * filled, "░" * (BAR_WIDTH - filled), "\033[0m")
 
 
 def _reset_hint(resets_at):
@@ -800,29 +853,51 @@ def start_refresher():
 
     pid 文件由子进程自己写（refresh_loop 启动时登记），父进程不写——
     两边都写会互相覆盖，pid 文件里的 pid 就不一定是真正在跑的那个。
+
+    多个 session 同时启动时，hook 会并发跑。单纯「读 pid 文件判断」有竞态：
+    两个 hook 都读到「没在跑」就都去拉一个进程。这里用 O_EXCL 原子创建锁文件互斥。
     """
     if os.environ.get("QUOTA_GUARD_NO_REFRESHER"):
         return None
     if refresher_running():
         return None
     script = os.path.abspath(__file__)
+    # 抢锁：O_EXCL 保证只有一个进程能创建成功。
+    lock_path = refresher_pid_path() + ".lock"
     try:
-        proc = subprocess.Popen(
-            [sys.executable, script, "--refresh-loop"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,  # 脱离 hook 进程的生命周期
-        )
-    except Exception as exc:
-        sys.stderr.write("%s 后台刷新进程启动失败：%s\n" % (MARKER, exc))
-        return None
-    # 等子进程自己登记 pid，否则紧接着来的下一个 hook 会看不到「已在跑」而重复拉起。
-    for _ in range(20):
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return None  # 别的 hook 正在拉起
+    except Exception:
+        lock_fd = None
+    try:
         if refresher_running():
-            break
-        time.sleep(0.1)
-    return proc.pid
+            return None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, script, "--refresh-loop"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,  # 脱离 hook 进程的生命周期
+            )
+        except Exception as exc:
+            sys.stderr.write("%s 后台刷新进程启动失败：%s\n" % (MARKER, exc))
+            return None
+        # 等子进程自己登记 pid，否则紧接着来的下一个 hook 会看不到「已在跑」而重复拉起。
+        for _ in range(20):
+            if refresher_running():
+                break
+            time.sleep(0.1)
+        return proc.pid
+    finally:
+        # 锁只保护「拉起」这一小段，拉完就放。
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+                os.remove(lock_path)
+            except Exception:
+                pass
 
 
 def main():

@@ -111,17 +111,91 @@ pid 文件只由 `start_refresher()` 写。手动跑 `quota_guard.py --refresh-l
 
 **修复**：刷新进程启动时自己写 pid 文件，父进程不再写——两边都写会互相覆盖，pid 文件里留下的不一定是真正在跑的那个。父进程拉起后等子进程登记完再返回，避免紧接着的下一个 hook 重复拉起。
 
+#### 13. 状态栏加了 `refreshInterval`，挂机的 session 不再显示旧数字（用户反馈「各 session 数据不同」）
+
+查出来「各 session 数据不同」其实是两层原因叠加：
+
+**第一层（已修）**：claude-hud 的 `resolveUsage` 让 stdin 的 5 小时窗口优先于外部快照，而 stdin 里的
+`rate_limits` 是 Claude Code 各 session 独立缓存的 Anthropic 官方额度，跟 MiniMax 套餐无关。
+换成插件自带的状态栏脚本后，各 session 读同一份快照。
+
+**第二层（本条修）**：Claude Code 的状态栏**不是定时刷新的**。重绘触发条件是一串比较项
+（claude.exe 里 `Eht()` 的 30 项对比），其中与配额相关的只有两个：
+
+- `so[28] !== U.getSnapshot` —— 消息流变了（发消息、/compact 等）
+- `so[25] !== io` —— statusLine 命令变了（改配置时触发一次）
+
+也就是说，**挂机不动的 session 会一直显示上次重绘那一刻的快照值**。四个 session 在不同时刻重绘过，
+各自显示的就是那个时刻的百分比——数字自然不一样。这跟快照文件本身无关。
+
+官方 `statusLine` 配置有 `refreshInterval`（秒），描述原文："Re-run the status line command every N
+seconds in addition to event-driven updates"。
+
+**修复**：状态栏配置加 `refreshInterval: 60`，让状态栏定时重跑，倒计时和配额自己走。
+
+#### 14. 多个 session 同时启动会拉起多个刷新进程（高）
+
+用户开了多个 session，发现后台有几个刷新进程在跑。每个 session 的 SessionStart hook 都会
+调用 `start_refresher()`，而它靠「读 pid 文件判断有没有在跑」来决定要不要拉起——多个 hook
+并发时都读到「没在跑」，就都去拉一个。
+
+**修复**：两把锁。
+
+- 拉起时用 `O_EXCL` 原子创建 `.lock` 文件互斥，只有一个 hook 能进
+- 刷新进程自己用 `O_EXCL` 独占 `.run` 文件，拿到锁的才活，其余立刻退出（多个子进程都会写 pid 文件，
+  最后一个覆盖前面的，但前面的还活着——两个进程一起打配额接口，白白多花配额还抢同一个快照文件）
+- 进程被杀时锁文件会留下，下次就再也起不来。加了信号处理，退出时清掉 pid 文件和运行锁
+
+**验证**：并发跑 8 次 SessionStart hook，刷新进程数为 1，pid 文件与实际进程一致。
+
+#### 15. 状态栏加了进度条（用户要求）
+
+原来只显示「5h 剩 92%」这样的数字，看不出消耗了多少。加一条进度条，填充部分 = 已消耗的额度：
+
+```
+配额 5h █░░░░░░░░░ 8% (4h44m) | 1周 ██████░░░░ 62% (4d16h)
+```
+
+颜色随用量变：低于 50% 绿色，过半黄色，80% 以上红色（跟登记定时任务的阈值一致）。
+
+#### 16. 关于「配额数字与真实消耗对不上」的调研
+
+用户反馈状态栏的 5h 数字与真实消耗差距很大，怀疑拿不到真实 token 消耗。查证结果：
+
+**MiniMax 编程套餐的官方额度接口只给百分比，不给 token 数。** `GET /v1/api/openplatform/coding_plan/remains` 的完整响应就这些字段：
+
+```json
+{
+  "model_remains": [{
+    "start_time": 1797167344548, "end_time": 1797185344548,
+    "current_interval_total_count": 0, "current_interval_usage_count": 0,
+    "current_interval_remaining_percent": 92,
+    "weekly_start_time": 1796968736913, "weekly_end_time": 1797573536913,
+    "current_weekly_total_count": 0, "current_weekly_usage_count": 0,
+    "current_weekly_remaining_percent": 38
+  }]
+}
+```
+
+- `current_interval_usage_count` / `total_count` 恒为 0（这个套餐不按次数算）
+- 没有任何 token 数字段
+- 试过 `/coding_plan/usage`、`/coding_plan/info`、`/coding_plan/detail`、`/coding_plan/records` 等路径，全部 404
+
+**CC Switch 用的就是同一个接口、同样的字段**（`parse_minimax_tiers`，Rust 侧逐字核对过）：把 `current_interval_remaining_percent` 反转成已用百分比，没有第二个数据源。
+
+**结论**：插件显示的就是 MiniMax 官方的口径，跟 CC Switch 一致，没有读错数据。此前各 session 显示不同，是 claude-hud 的问题（stdin 优先，取的是 Claude Code 自己缓存的 Anthropic 官方额度，跟 MiniMax 套餐无关），现已通过独立状态栏绕开。
+
 ### 三、改动的已有文件
 
 | 文件 | 改动 |
 | --- | --- |
-| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks`；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改显示剩余额度与倒计时 |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar`；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
 | `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
 | `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
 | `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |
 | `plugins/quota-guard/CHANGELOG.md` | 本文件 |
 | `.claude-plugin/marketplace.json` | `quota-guard` 条目版本 `0.2.0` → `0.3.0` |
-| `~/.claude/settings.json` | `statusLine` 改指本插件脚本（原文件已备份） |
+| `~/.claude/settings.json` | `statusLine` 改指本插件脚本，并加 `refreshInterval: 60`（原文件已备份） |
 
 ### 四、验证记录
 
@@ -143,6 +217,9 @@ pid 文件只由 `start_refresher()` 写。手动跑 `quota_guard.py --refresh-l
 | 多 session 一致 | 两个进程并行跑状态栏脚本 | 通过，输出完全相同 |
 | pid 字段处理 | 造一个别的会话已认领的任务（带 pid），再登记新任务 | 通过，别的会话的 pid 保留，新任务不写 pid |
 | 不重复拉起刷新进程 | 连续跑 3 次 hook | 通过，进程数始终为 1，pid 文件与实际进程一致 |
+| 状态栏进度条 | 跑 `statusline.sh`，并测 0/5/33/50/62/80/92/100 各档 | 通过，条长与百分比一致，颜色随用量切换 |
+| MiniMax 额度口径 | 完整看接口响应 + 试 4 个候选路径 | 确认只有百分比，无 token 字段；其它路径全 404 |
+| 状态栏实时刷新 | 起一个挂机的交互会话，看状态栏内容是否自动变化 | 见下方记录 |
 
 ### 五、还没做的
 
