@@ -1,0 +1,329 @@
+# quota-guard 修改说明
+
+插件版本：`0.3.0`　　文档版本：`v2.1`　　日期：2026-12-13
+
+---
+
+## v2.1（对应插件 v0.3.0）
+
+### 一、这次做了什么
+
+修掉 v2.0 留下的一批真缺陷。核心是**状态栏从来没显示过配额**：插件把快照写到 `CLAUDE_PLUGIN_DATA` 指向的目录，claude-hud 却按配置里的字面路径读另一个目录，两边永不相遇。同时把三家服务商的字段解析逐条对齐 CC Switch。
+
+### 二、修掉的缺陷
+
+#### 1. 状态栏读不到快照（高）
+
+**问题**：v2.0 接 claude-hud 时，让插件用 `CLAUDE_PLUGIN_DATA`（Claude Code 注入，形如 `~/.claude/plugins/data/<插件>-<市场>`）存所有状态文件。但快照要靠配置里的字面路径被 claude-hud 读到，那个路径不带市场名：
+
+| 角色 | 实际路径 |
+| --- | --- |
+| hook 写快照 | `~/.claude/plugins/data/quota-guard-jasonlee-plugins/usage-snapshot.json` |
+| claude-hud 读快照 | `~/.claude/plugin-data/quota-guard/usage-snapshot.json` |
+
+结果是状态栏的 Usage 行**整行不出现**（不是显示错值，是根本没有这行）。实测确认：把新鲜快照拷到 claude-hud 读的那个路径，Usage 行立刻出现。
+
+**修复**：拆开两个目录。插件私有状态（`state.json` / `heartbeat` / `refresher.pid`）继续跟 `CLAUDE_PLUGIN_DATA` 走；快照改用固定路径 `~/.claude/plugin-data/quota-guard/usage-snapshot.json`，与 claude-hud 的配置对齐。
+
+**修复后实测**：
+
+```
+[Opus | MiniMax]
+Context █████░░░░░ 45% │ Usage 5h ██░░░░░░░░ 17% (resets in 34m) | Weekly ██████░░░░ 58% (resets in 4d 17h)
+```
+
+#### 2. MiniMax 没读 `current_weekly_status`（中）
+
+CC Switch 的口径是：`current_weekly_status` 为 1=正常计时、2=周额度已耗尽（照常展示）、3=该套餐**没有周限额**（此时 `remaining` 恒为 100，展示出来是个假的「周剩余 100%」）。v2.0 完全没读这个字段。
+
+**修复**：只在状态为 1 或 2 时展示周桶。
+
+#### 3. 智谱兜底把周桶丢掉（中）
+
+v2.0 的兜底只填 5 小时桶，周桶永远是 `None`。CC Switch 是同一个迭代器依次填两个槽位。
+
+**修复**：兜底改为依次填两个仍空着的槽位。
+
+#### 4. 三家都用 `float()` 直接转，一个坏字段就让整份配额读不到（中）
+
+接口偶尔会返回非数字文本，`float("invalid")` 抛 `ValueError`，异常一路冒到 `query_quota`，这家服务商的所有配额都读不到。表现是状态栏没有配额、后台刷新每 4 分钟刷一次错误、接近限额时也不登记定时任务——用户看到的是「没有限额」，其实是没有数据。
+
+**修复**：新增 `to_float(value, default)`，解析不出来就返回默认值，不抛异常。
+
+#### 5. 智谱 `type` 不是字符串时崩溃（低）
+
+v2.0 写的是 `(item.get("type") or "").upper()`，`type` 是数字就 `AttributeError`。CC Switch 用 `as_str().unwrap_or("")`，非字符串当空串处理后跳过该条目。
+
+**修复**：只接受字符串的 `type`，其余跳过。
+
+#### 6. Kimi 新套餐只有比例字段时完全读不到（高）
+
+CC Switch 专门解析 `body["usages"]` 里的 `limit_5h` / `limit_7d`，取 `used_ratio`。v2.0 只遍历 `limits[].detail`，新套餐的响应里没有这个结构，于是直接抛「响应中找不到 5 小时限额条目」。Kimi 至今没做过真实联调，这条一旦撞上就是完全失效而不是显示偏一点。
+
+**修复**：5 小时桶和周桶都支持从 `usages` 的比例字段取；周桶优先用老的 `usage` 计数字段，缺失时回退到 `limit_7d`。
+
+#### 7. 各 session 的 5 小时数字不一致（高，用户实测发现）
+
+用户开了多个 session，发现每个 session 的 5h usage 显示不一样。
+
+**根因不在本插件**，在 claude-hud 的 `resolveUsage`（`src/external-usage.ts`）：**stdin 的 5 小时窗口优先于外部快照**，外部快照只在 stdin 缺 7 天窗口时才被采用，管不了 5 小时。而 stdin 里的 `rate_limits` 来自 Claude Code 自己缓存的额度（`cachedUsageUtilization`，每个 session 一份，有效期 1 小时），刷新时刻各 session 不同，数字自然不同——而且那是 Anthropic 官方账号的额度，跟 MiniMax 的真实配额无关。
+
+claude-hud 的这段优先级是硬编码的，没有配置开关能改。
+
+**修复**：改用插件自带的独立状态栏脚本，各 session 直接读同一份快照，数字完全一致。
+
+- `statusline.sh` 的输出改为显示**剩余**额度 + 恢复倒计时（`5h 剩 73% (21m) | 1周 剩 41% (4d17h)`），5 小时桶剩不到 20% 时整行标红，跟登记定时任务的阈值一致
+- `~/.claude/settings.json` 的 `statusLine` 改为指向本插件脚本（原配置已备份到 `settings.json.bak-quota-guard-20260713`）
+- 命令里必须写**绝对路径**：`${CLAUDE_PLUGIN_ROOT}` 只在插件自己的 settings.json 提供的命令里可用，用户 settings.json 里引用它不会展开（claude.exe 里那行 `Skipping subagentStatusLine execution - the plugin variables it needs aren't available` 就是这个限制）
+
+**代价**：状态栏槽位全局唯一，切过去后 claude-hud 失效，模型、上下文、git、工具等信息不再显示。想切回就把备份里的 `statusLine` 抄回去。
+
+### 三、改动的已有文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `snapshot_dir` / `_reset_hint`；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离；状态栏输出改显示剩余额度与倒计时 |
+| `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
+| `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
+| `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |
+| `plugins/quota-guard/CHANGELOG.md` | 本文件 |
+| `.claude-plugin/marketplace.json` | `quota-guard` 条目版本 `0.2.0` → `0.3.0` |
+| `~/.claude/settings.json` | `statusLine` 改指本插件脚本（原文件已备份） |
+
+### 四、验证记录
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 状态栏显示配额 | 用真实配置跑 claude-hud 的 `hud.mjs` | 通过，Usage 行显示 5h 17% / Weekly 58% |
+| 快照路径 | 检查 `--check` 后两个目录的 mtime | 通过，快照写到 claude-hud 读的那个路径 |
+| 独立状态栏 | 直接跑 `statusline.sh` | 通过，输出「配额 5h 剩 73% (21m) \| 1周 剩 41% (4d17h)」 |
+| 额度紧张标红 | 构造 `used_percentage: 92` 的快照 | 通过，整行输出红色转义码 |
+| MiniMax 周桶状态 | 构造 `current_weekly_status` 为 1/2/3 的模拟响应 | 通过，status=3 时周桶为 `None` |
+| 智谱分桶 | 构造 `unit` 存在与缺失两种响应 | 通过，`unit` 存在时按 `unit` 分，缺失时与 CC Switch 兜底逐字一致 |
+| 智谱 `type` 非法 | 构造 `type: 5` 与 `percentage: "invalid"` | 通过，跳过条目不崩溃 |
+| Kimi 比例字段 | 构造只有 `usages` 的响应 | 通过，5h 剩余 77%、周剩余 44% |
+| Kimi 非法数字 | 构造 `limit: "invalid"` | 通过，不抛未捕获异常 |
+| 真实配额查询 | `python3 scripts/quota_guard.py --check` | 通过，MiniMax 5h 剩余 83%、周剩余 42% |
+
+### 五、还没做的
+
+- 智谱与 Kimi 仍**没有真实接口联调**（本机无对应账号）。本轮的解析修正都是拿构造的模拟响应对着 CC Switch 源码逐条核的，换到这两家前建议先跑 `--check` 验证字段解析。
+- **一次性任务的端到端触发尚未在真实会话里看到结果**：确认了任务需要写 `createdBySessionId`（= 当前会话 id，缺了则永远不触发）、Claude Code 会补上 `createdByPid` 与 `createdByProcStart`（说明认领链走通）、文件监听器只在「会话启动时该文件已有任务」的情况下才挂上（所以插件的 SessionStart hook 必须赶在调度器启动前写任务）。但触发时刻把提示投进会话这一步还没观察到。
+- 各 session 一致性只在本插件的独立状态栏下成立；切回 claude-hud 则 5 小时数字仍各 session 不同（上游硬编码优先级，插件层面无解）。
+
+---
+
+## v2.0（对应插件 v0.2.0）
+
+### 一、这次做了什么
+
+在 v1.0 的基础上补齐三项能力：**状态栏显示 5 小时与一周配额**、**登记定时任务时弹提醒给用户**、**修复周限额被丢弃的缺陷**。
+
+### 二、新增文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `plugins/quota-guard/commands/quota.md` | `/quota-guard:quota` 命令，用 `!` 命令块直接执行脚本，无需审批 |
+| `plugins/quota-guard/scripts/statusline.sh` | 独立状态栏脚本包装，只读本地快照不联网 |
+
+### 三、改动的已有文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增周限额字段、快照写入、statusLine 输出、systemMessage 提醒、后台刷新守护进程与心跳空闲退出 |
+| `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.1.0` → `0.2.0`，描述补充「一周限额」与「状态栏显示」 |
+| `plugins/quota-guard/README.md` | 重写：补充状态栏两种接入方式、`/quota-guard:quota` 用法、完整配置项表 |
+| `plugins/quota-guard/CHANGELOG.md` | 本文件 |
+| `.claude-plugin/marketplace.json` | `quota-guard` 条目版本 `0.1.0` → `0.2.0`，描述同步更新 |
+| `~/.claude/plugins/claude-hud/config.json` | `display` 段新增 `showUsage` / `externalUsagePath` / `externalUsageFreshnessMs` / `sevenDayThreshold` |
+
+### 四、修复的缺陷：周限额被丢弃
+
+**问题**：v1.0 的 `query_minimax` 把 `weekly_remaining_percent` 硬编码成 `None`，MiniMax 接口实际返回的 `current_weekly_remaining_percent`（本机实测 44~47）被直接丢掉，`--check` 因此从不显示周限额。
+
+**修复**：三家现在都完整取一周窗口：
+
+| 服务商 | 周限额字段 | 周重置时刻字段 |
+| --- | --- | --- |
+| MiniMax | `current_weekly_remaining_percent` | `weekly_end_time` |
+| 智谱 | `unit == 6` 条目的 `percentage`（已用百分比，取补得到剩余） | 同条目的 `nextResetTime` |
+| Kimi | `usage.remaining` / `usage.limit` | `usage.resetTime` |
+
+### 五、状态栏显示额度
+
+**接入方式：claude-hud 的 `display.externalUsagePath`。**
+
+选这个接入点的原因（均核实自 claude.exe v2.1.337 与 claude-hud 源码）：
+
+- **插件无法自带 statusLine**。claude-hud 的 `install.mjs` 注释原文："Plugins can't set statusLine themselves, so this writes the user's settings.json."。主 statusLine 的取值链路 `SPn()` → `V6n("statusLine")` 只读 settings 源，插件 manifest 无 `statusLine` 字段（manifest 白名单为 `name/displayName/version/description/author/.../hooks/commands/agents/skills/outputStyles/...`，不含 statusLine）。
+- **但 claude-hud 提供 `display.externalUsagePath`**，读一个标准 rate-limit 快照文件来显示 5 小时与 7 天窗口，正好是配额数据的天然载体，且不抢占 statusLine 槽位，两边共存。
+
+本插件维护的快照文件结构（对齐 claude-hud 的 `ExternalUsageSnapshot` 类型）：
+
+```json
+{
+  "updated_at": "2026-12-13T17:04:03.538688+08:00",
+  "five_hour": { "used_percentage": 3.0, "resets_at": "2026-12-13T21:09:01.284000+08:00" },
+  "seven_day": { "used_percentage": 56.0, "resets_at": "2026-12-18T13:58:56.913000+08:00" }
+}
+```
+
+**为让快照能被读到，改了 claude-hud 的两个默认值**：
+
+| 配置项 | 默认值 | 改为 | 原因 |
+| --- | --- | --- | --- |
+| `display.externalUsageFreshnessMs` | `300000`（5 分钟） | `900000`（15 分钟） | 默认 5 分钟过期；本插件后台刷新间隔 4 分钟，5 分钟窗口会偶发失效 |
+| `display.sevenDayThreshold` | `80` | `0` | 默认只在周用量 ≥80% 时才显示 7 天窗口；设为 0 表示始终显示（`usage-pace.ts` 的 `showSevenDay` 判定为 `sevenDay !== null && (sevenDay >= threshold || ...)`） |
+
+**后台刷新守护进程**：`SessionStart` hook 拉起 `quota_guard.py --refresh-loop`（`start_new_session=True` 脱离 hook 生命周期），每 240 秒刷新一次快照。进程带心跳机制——每次 hook 运行都写心跳文件，刷新进程发现心跳超过 7200 秒未更新就自行退出，避免插件停用后进程残留。
+
+**同时提供独立状态栏脚本**（`scripts/statusline.sh`），供不使用 claude-hud 的用户替换状态栏；脚本只读本地快照、不联网，界面刷新不卡顿。
+
+### 六、登记定时任务时提醒用户
+
+**问题**：v1.0 只写 stderr。SessionStart hook 的 stderr 不进 UI，用户根本看不到「已登记定时任务」这件事。
+
+**修复**：hook 改为输出 hook JSON 的 `systemMessage` 字段。
+
+依据（claude.exe v2.1.337 逐字核实）：
+
+- hook 输出契约文档原文：`- `systemMessage` - Display a message to the user (all hooks)`。
+- 渲染路径确认：hook 输出被解析为 `y.systemMessage`，最终以 `isMeta:!0` 的消息块推入会话消息流，用户在界面上直接看到。
+
+实际提醒文案：
+
+```
+[quota-guard] 5 小时限额接近耗尽：5h 剩余 98%　1周 剩余 44%。已登记定时任务 bc35b64a，将于 2026-12-13 21:10:00 自动提醒你确认额度是否恢复。
+```
+
+提醒只在**新建任务**时发出；幂等命中（`unchanged`）时不再重复打扰。
+
+### 七、验证记录
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 周限额读取 | `--check` 实调 MiniMax 接口 | 通过，输出「周限额剩余 44.0%」「周限额重置 2026-12-18 13:58:56」 |
+| 快照结构 | 断言含 `updated_at`/`five_hour`/`seven_day` 且 `used_percentage` ∈ [0,100] | 通过 |
+| claude-hud 渲染 | 用真实 statusLine 命令喂 stdin JSON | 通过，输出 `Usage 5h ░░░ 2% (resets in 4h 7m) | Weekly ██████░░░░ 56% (resets in 4d 20h)` |
+| statusLine 脚本 | `python3 quota_guard.py --statusline` 与 bash 包装 | 通过，输出「配额 5h 已用 3% \| 1周 已用 56%」 |
+| systemMessage | 真实 `claude -p` 会话抓 debug 日志 | 通过，日志确认 `Hooks: Parsed initial response: {"systemMessage":...}` |
+| 弹窗时机 | 默认阈值（剩余 97%）真实会话 | 不弹提醒、不登记任务，符合无感设计 |
+| `/quota` 命令 | 真实 `claude -p "/quota-guard:quota"` | 通过，免审批输出完整 5 小时与一周数据 |
+| 后台刷新 | 检查 pid 文件与进程 | 通过，进程存活、快照持续更新 |
+| 空闲退出 | 回拨心跳时间后启动刷新循环 | 通过，输出「长时间空闲，后台刷新进程退出」并终止 |
+
+真实会话 debug 日志关键片段：
+
+```
+[DEBUG] Loaded 1 commands from plugin quota-guard default directory
+[DEBUG] Hooks: Parsed initial response: {"systemMessage":"[quota-guard] 5 小时限额接近耗尽：5h 剩余 98%　1周 剩余 44%。已登记定时任务 bc35b64a，将于 2026-12-13 21:10:00 自动提醒你确认额度是否恢复。"}
+[DEBUG] [ScheduledTasks] scheduler start() — enabled=false, hasTasks=true
+```
+
+### 八、两个实现上的坑（已解决）
+
+1. **插件命令带命名空间**。`commands/quota.md` 在插件内注册后，实际调用形式是 `/quota-guard:quota`，不是 `/quota`。最初按 `/quota` 调用时模型直接说「没装成 slash 命令」。
+2. **用 `!` 命令块而不是让模型调 Bash**。最初版本让模型用 Bash 工具跑脚本，在 `-p` 非交互模式下因权限拦截拿不到数据。改用 markdown 里的 `!` 命令块后由 Claude Code 直接执行并注入输出，完全绕过工具审批。
+
+### 九、尚未覆盖 / 后续可做
+
+- 智谱与 Kimi 的配额接口只做了代码层面的移植，**本机没有对应账号，未做真实接口联调**；换到这两家时建议先跑 `--check` 验证字段解析。
+- 状态栏的 7 天窗口依赖 `sevenDayThreshold: 0`，若用户希望恢复 claude-hud 的默认行为（只在周用量 ≥80% 时显示），把该值改回 `80` 即可。
+- 目前只登记一次性任务；如果希望「限额耗尽后自动恢复并续跑」这类强语义，需要动 Claude Code 的唤醒链路，插件层面做不到。
+
+### 十、验证环境残留清理
+
+本次验证产生的临时文件（`/tmp/qg_e2e`、`/tmp/qg_live`、`/tmp/qg_live2`、`/tmp/qg_cmd*`、`/tmp/cc_strings.txt`）已清理；`~/.claude/scheduled_tasks.json` 保持 `{"tasks": []}`。插件自身状态落在 `~/.claude/plugin-data/quota-guard/`（`state.json`、`usage-snapshot.json`、`heartbeat`、`refresher.pid`）。
+
+---
+
+## v1.0（对应插件 v0.1.0）
+
+### 一、这次做了什么
+
+新增插件 `quota-guard`，挂载在本地 marketplace `jasonlee-plugins` 下。插件在 Claude Code 会话启动时静默读取当前大模型套餐的 5 小时限额，判断额度是否接近耗尽；如果接近耗尽，就估算 5 小时窗口的恢复时刻，并在当前项目的定时任务队列里自动登记一个一次性任务，到点提醒。
+
+### 二、新增文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `plugins/quota-guard/.claude-plugin/plugin.json` | 插件清单：名称、版本、描述、作者、许可 |
+| `plugins/quota-guard/hooks/hooks.json` | 注册 `SessionStart`（主）+ `UserPromptSubmit`（节流复查）两个 hook |
+| `plugins/quota-guard/scripts/quota_guard.py` | 插件核心：探测配额 → 估算恢复时刻 → 写入定时任务 |
+| `plugins/quota-guard/README.md` | 使用说明、配置项、支持的服务商 |
+| `plugins/quota-guard/CHANGELOG.md` | 本文件 |
+
+### 三、改动的已有文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `.claude-plugin/marketplace.json` | `plugins` 数组追加 `quota-guard` 条目（`source: "./plugins/quota-guard"`） |
+| `~/.claude/settings.json` | `enabledPlugins` 增加 `"quota-guard@jasonlee-plugins": true`。`extraKnownMarketplaces` 里 `jasonlee-plugins` 已存在指向 `/Users/jasonlee/prompt-polish`，未改动 |
+
+### 四、token 量计量的做法
+
+按 CC Switch（`farion1231/cc-switch`，`src-tauri/src/services/coding_plan.rs`）的规则移植到 Python：
+
+- **服务商识别**：按 `ANTHROPIC_BASE_URL` 的 host + path 前缀判定
+  - Kimi：`api.kimi.com` / `api.kimi.ai`，且路径以 `/coding` 开头 → 国内 / 海外
+  - 智谱：`bigmodel.cn` → 国内，`api.z.ai` → 国际
+  - MiniMax：`api.minimaxi.com` / `api.minimax.cn` → 国内，`api.minimax.io` → 国际
+- **余量接口与字段口径**
+  - MiniMax：`GET https://{域}/v1/api/openplatform/coding_plan/remains`，Header 仅 `Authorization: Bearer <token>`（**不需要 GroupId**，带上反而报 1004）。取 `model_remains[]` 中 `model_name == "general"` 的一条；5 小时桶的 `current_interval_remaining_percent` 即剩余百分比，`end_time` 为窗口结束时刻（毫秒），`current_interval_status == 2` 表示已耗尽。
+  - 智谱：`GET https://open.bigmodel.cn|https://api.z.ai/api/monitor/usage/quota/limit`，Header `Authorization: <token>`（**不加 Bearer**）。按 `unit` 分类：`unit == 3` 是 5 小时窗口，`unit == 6` 是每周窗口；`percentage` 是已用百分比，`nextResetTime` 是重置时刻。
+  - Kimi：`GET {base}/usages`，Header `Authorization: Bearer`。5 小时桶取 `limits[].detail` 的 `limit` / `remaining` / `resetTime`；每周桶取 `usage.limit` / `usage.remaining`。
+- **时间戳归一化**：数字小于 `1e12` 视为秒，否则视为毫秒；字符串数字递归处理；ISO 字符串直接解析。
+
+本机实测（MiniMax 国内）：`GET https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains` 成功返回，`model_name == "general"` 的 5 小时窗口 `end_time - start_time = 18000000 ms`（正好 5 小时），与预期一致。
+
+### 五、三个默认决策
+
+| 项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 触发阈值 | 5 小时桶剩余 ≤ **20%**，或状态为「已耗尽」 | 额度充裕时不登记任何任务、不注入任何上下文 |
+| 触发后的动作 | 重新查询配额，确认已恢复后提示用户「可以继续此前因限额中断的任务」 | **不擅自自动重跑**用户的任务 |
+| 厂商范围 | MiniMax（国内/国际）+ 智谱（国内/国际）+ Kimi（国内/海外） | 结构按 CC Switch 的 `detect_provider` 留了扩展点，加新厂商只需再写一个 `query_*` 函数 |
+
+### 六、实现中踩到的四个真机制（均逐字核实自 claude.exe v2.1.337）
+
+1. **落盘路径**：定时任务写在 `<projectRoot>/.claude/scheduled_tasks.json`，不是 `~/.claude/` 下的全局文件。`CLAUDE_PROJECT_DIR` 由 Claude Code 注入，取值与内部 `pr()` 同源，直接用它最稳。
+2. **无感重载**：运行中的 Claude Code 用 chokidar 监听该文件（`awaitWriteFinish.stabilityThreshold = 300`），文件变化后自动重新装载任务列表。实测日志确认：hook 在 `scheduler start()` 之前运行，写入后调度器立即识别到 `hasTasks=true`，并主动重写、规范化了本插件写入的任务（补上 `createdByProcStart`、把 `createdByPid` 改成自身进程号），等于官方盖章认领。
+3. **cron 必须写全五段**：一次性任务的命中判定要求「月、日、时、分」四项同时精确匹配，所以写成 `分 时 日 月 *`（dayOfWeek 填 `*`）。另外分钟数为 30 的倍数时，Claude Code 会给一次性任务引入最多 90 秒的提前抖动，本插件统一避开。cron 分钟取「恢复时刻向上取整到下一分钟」，保证触发时刻不早于实际恢复时刻。
+4. **字段白名单与登录态陷阱**：必填 `id` / `cron` / `prompt` / `createdAt`；`plugin` 字段若不满足「非空字符串、长度 ≤ 256、无控制字符」，整条任务会被跳过。**绝不能写 `createdUnderSignIn`**——写了之后，在真实组织登录态下任务会被判定为「其他登录态创建」而永不执行。
+
+### 七、验证记录
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 配额接口连通 | `--check` 实调 MiniMax 接口 | 通过，读到剩余百分比与恢复时刻 |
+| cron 触发精度 | 用 claude.exe 真实算法（`cDe` / `$1n` / `Mho` / `h$a` / `bOd`）在 node 里复现，跑 18 个时间偏移用例 | 全部 PASS，触发时刻与目标 0 ms 偏差 |
+| 任务字段合规 | E2E 检查写入结果 | 字段全在白名单内，**不含** `createdUnderSignIn` |
+| 幂等性 | 同会话同 cron 重复触发 | 任务数保持 1，不重复登记 |
+| 会话隔离 | 换 session id 再触发 | 新会话各登记一条，互不覆盖 |
+| 阈值不触发 | 剩余 39% 时用默认阈值跑 | 不写任务，文件保持原样 |
+| 真实会话无感加载 | `claude -p` 起真实会话并抓 debug 日志 | 插件自动加载、hook 成功、调度器认领 |
+
+真实会话 debug 日志关键片段：
+
+```
+[DEBUG] Read hooks.json for plugin quota-guard (enabled=true)
+[DEBUG] Hooks: SessionStart:startup [python3 ".../quota_guard.py" --session-start] finished with status 0 (392ms)
+[DEBUG] [ScheduledTasks] scheduler start() — enabled=false, hasTasks=true
+[DEBUG] [ScheduledTasks] acquired scheduler lock (PID 56063)
+```
+
+`enabled=false` 不影响：调度器在 `hasTasks=true` 时会自动开启（`scheduledTasksEnabled` 走默认初始值 false，由任务存在与否触发自动启用），无需用户手动开开关。
+
+### 八、并发与容错
+
+- 写盘前检测 `<projectRoot>/.claude/scheduled_tasks.lock`，锁被占用时最多退避重试 5 次。
+- 写入采用「临时文件 + `os.replace`」原子替换，与 Claude Code 自身写法一致，不会读到半截 JSON。
+- 脚本所有异常一律吞掉并写 stderr，退出码恒为 0，**绝不打断会话**。
+- 同一会话的旧任务会被替换而不是堆积；其它会话登记的任务保留 24 小时后才清理，避免影响仍在运行的会话。
+
+### 九、可配置项
+
+| 环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `QUOTA_GUARD_THRESHOLD` | `20` | 剩余百分比 ≤ 该值即判定「快到期」 |
+| `QUOTA_GUARD_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |

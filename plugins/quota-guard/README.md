@@ -1,0 +1,163 @@
+# quota-guard
+
+读取当前正在使用的 Claude Code 大模型套餐的 **5 小时限额**与**一周限额**，在状态栏显示额度，估算 5 小时窗口的恢复时刻，并在 Claude Code 的定时任务队列里自动登记一次性提醒。
+
+## 它解决什么问题
+
+Claude Code 在第三方套餐（MiniMax 编程套餐 / 智谱 GLM / Kimi For Coding）上跑到 5 小时限额时会被中断，但界面上不会告诉你「额度什么时候回来」。本插件做三件事：
+
+1. **显示额度**：把 5 小时与一周的剩余额度显示在 Claude Code 状态栏。
+2. **估算恢复时刻**：额度接近耗尽时，算出 5 小时窗口什么时候恢复。
+3. **自动登记定时**：在当前项目的定时任务队列里登记一个一次性任务，到点提醒你确认额度是否恢复。
+
+额度充裕时不产生任何定时任务、不弹任何提示，对日常使用无感。
+
+## 一、状态栏显示额度
+
+### 方式 A：独立状态栏脚本（推荐）
+
+把本插件的脚本设为状态栏，各 session 显示的数字完全一致。写进 `~/.claude/settings.json`：
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "bash \"/绝对路径/plugins/quota-guard/scripts/statusline.sh\""
+  }
+}
+```
+
+必须写**绝对路径**：`${CLAUDE_PLUGIN_ROOT}` 只在插件自己的 settings.json 提供的命令里可用，用户 settings.json 里引用它不会展开。
+
+效果：
+
+```
+配额 5h 剩 73% (21m) | 1周 剩 41% (4d17h)
+```
+
+显示的是**剩余**额度，括号里是恢复倒计时。5 小时桶剩不到 20% 时整行变红，跟插件登记定时任务的阈值一致。
+
+脚本只读本地快照、不联网，界面刷新不会卡顿。
+
+**代价**：状态栏槽位全局唯一，这样配置会让 claude-hud 失效，模型、上下文、git、工具等信息都不再显示。
+
+### 方式 B：接入 claude-hud（不抢状态栏，但 5 小时数字各 session 不一致）
+
+claude-hud 提供 `display.externalUsagePath`，会读取一个标准 rate-limit 快照文件来显示 5 小时与 7 天窗口。本插件会自动维护这个快照文件。
+
+在 `~/.claude/plugins/claude-hud/config.json` 的 `display` 段加上：
+
+```json
+{
+  "display": {
+    "showUsage": true,
+    "externalUsagePath": "~/.claude/plugin-data/quota-guard/usage-snapshot.json",
+    "externalUsageFreshnessMs": 900000,
+    "sevenDayThreshold": 0
+  }
+}
+```
+
+三个配置项的作用：
+
+- `externalUsagePath`：指向本插件写的快照文件。这个路径必须与本插件实际写入的位置一致，否则状态栏不显示配额。
+- `externalUsageFreshnessMs`：快照有效期（毫秒）。claude-hud 默认只有 5 分钟，快照过期就不显示；这里放宽到 15 分钟，与本插件的刷新间隔匹配。
+- `sevenDayThreshold`：周窗口的显示阈值。claude-hud 默认只在周用量 ≥80% 时才显示 7 天窗口，设为 `0` 表示始终显示。
+
+效果：
+
+```
+Usage 5h ░░░░░░░░░░ 2% (resets in 4h 7m) | Weekly ██████░░░░ 56% (resets in 4d 20h)
+```
+
+**5 小时窗口的数字各 session 不一致**，这不是本插件的问题：claude-hud 的 `resolveUsage` 让 stdin 的 5 小时窗口优先于外部快照，而 stdin 里的 `rate_limits` 是 Claude Code 自己缓存的 Anthropic 官方额度——每个 session 各自缓存一份（有效期 1 小时），刷新时刻不同，数字自然不同，跟 MiniMax 的真实配额无关。
+
+外部快照在这个模式下只能补 7 天窗口（stdin 缺 7 天时才用），管不了 5 小时。第三方套餐下想要各 session 一致的 5 小时数字，只能用方式 A。
+
+## 二、手动查询
+
+在 Claude Code 里：
+
+```
+/quota-guard:quota
+```
+
+插件命令带命名空间，需要写全 `/quota-guard:quota`。输出示例：
+
+```
+MiniMax 编程套餐（国内）：
+
+- 5 小时限额剩余 96.0%（正常），预计恢复时刻 2026-12-13 21:09:01
+- 周限额剩余 44.0%，重置时刻 2026-12-18 13:58:56
+```
+
+也可以在任意终端直接跑：
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check
+```
+
+## 三、自动登记定时任务
+
+`SessionStart` hook 运行探测脚本，按 `ANTHROPIC_BASE_URL` 判定服务商，查询 5 小时与一周配额。
+
+- 5 小时剩余 ≤ **20%** 或状态为「已耗尽」时，把一个一次性任务写进 `<项目根>/.claude/scheduled_tasks.json`。
+- Claude Code 通过文件监听自动重载该文件并安排触发，无需重启会话。
+- 登记成功时，会在会话里弹一条提醒（Claude Code hook 契约里的 `systemMessage`，官方语义是「Display a message to the user」），告知已登记的触发时刻。
+- 触发时向会话投喂一条提示，让 Claude 重新查一次额度并告知是否可以继续此前中断的任务（不会擅自重跑用户任务）。
+
+`UserPromptSubmit` hook 作为补充：默认每 30 分钟最多复查一次，用于在会话中途额度进一步下降时更新定时。
+
+## 四、支持的服务商
+
+| 服务商 | 判定依据（`ANTHROPIC_BASE_URL`） | 余量接口 |
+| --- | --- | --- |
+| MiniMax 编程套餐（国内） | `api.minimaxi.com` / `api.minimax.cn` | `GET /v1/api/openplatform/coding_plan/remains` |
+| MiniMax 编程套餐（国际） | `api.minimax.io` | 同上 |
+| 智谱 GLM（国内） | `bigmodel.cn` | `GET /api/monitor/usage/quota/limit` |
+| 智谱 GLM（国际） | `api.z.ai` | 同上 |
+| Kimi For Coding（国内） | `api.kimi.com` + 路径前缀 `/coding` | `GET {base}/usages` |
+| Kimi For Coding（海外） | `api.kimi.ai` + 路径前缀 `/coding` | 同上 |
+
+接口与字段口径参照 CC Switch（`src-tauri/src/services/coding_plan.rs`）的实现。5 小时与一周两个窗口都取：
+
+- MiniMax：`current_interval_remaining_percent` / `end_time`；周桶取 `current_weekly_remaining_percent` / `weekly_end_time`，仅在 `current_weekly_status` 为 1（正常计时）或 2（周额度已耗尽）时展示——状态为 3 表示该套餐没有周限额
+- 智谱：`unit == 3` 是 5 小时窗口，`unit == 6` 是每周窗口；`percentage` 是已用百分比，`nextResetTime` 是重置时刻。分桶只认 `unit`，不按重置时刻排序——周期末尾每周窗口会先于 5 小时窗口重置，那样排会把两桶标反
+- Kimi：5 小时桶取 `limits[].detail` 的 `limit` / `remaining` / `resetTime`；每周桶取 `usage.limit` / `usage.remaining` / `usage.resetTime`。新套餐只回比例字段时，改从 `usages.limit_5h` / `usages.limit_7d` 的 `used_ratio` 取
+
+## 五、配置
+
+全部通过环境变量覆盖，缺省值已适合绝大多数情况：
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `QUOTA_GUARD_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」，触发登记 |
+| `QUOTA_GUARD_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |
+| `QUOTA_GUARD_REFRESH_INTERVAL` | `240` | 后台刷新循环间隔（秒），需小于 claude-hud 的快照有效期 |
+| `QUOTA_GUARD_REFRESH_IDLE_TIMEOUT` | `7200` | 后台刷新进程空闲退出阈值（秒） |
+| `QUOTA_GUARD_SNAPSHOT_PATH` | `~/.claude/plugin-data/quota-guard/usage-snapshot.json` | 快照文件路径 |
+| `QUOTA_GUARD_NO_REFRESHER` | 未设置 | 设为任意值可禁用后台刷新进程 |
+
+凭据来源：进程环境变量优先，其次 `~/.claude/settings.json` 的 `env` 段（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`）。
+
+## 六、实现要点
+
+- 一次性任务的 cron 写成 `分 时 日 月 *` 五段。Claude Code 的一次性任务命中判定要求月、日、时、分四项同时精确匹配，缺一不可。
+- cron 分钟取「恢复时刻向上取整到下一分钟」，并避开 30 的倍数（Claude Code 对整 30 分钟的一次性任务会引入最多 90 秒提前抖动）。
+- 任务字段严格落在 Claude Code 的白名单内，且**不写** `createdUnderSignIn`——写了这个字段，在真实组织登录态下任务会被判定为「其他登录态创建」而永不执行。
+- 写入前检测 `<项目根>/.claude/scheduled_tasks.lock`，避免与 Claude Code 自身写盘竞争；写入采用临时文件 + `os.replace` 原子替换。
+- 同一会话重复触发保持幂等（不重复登记），旧任务会被替换而不是堆积。
+- 后台刷新进程用心跳文件判断空闲：超过 2 小时没有任何 hook 活动就自行退出，避免插件停用后进程残留。
+
+## 七、目录结构
+
+```
+quota-guard/
+├── .claude-plugin/plugin.json
+├── hooks/hooks.json
+├── commands/quota.md            # /quota-guard:quota 命令
+├── scripts/quota_guard.py       # 插件核心
+├── scripts/statusline.sh        # 独立状态栏脚本
+├── README.md
+└── CHANGELOG.md
+```
