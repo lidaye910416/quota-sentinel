@@ -773,7 +773,7 @@ def refresh_loop():
         time.sleep(interval)
 
 
-def statusline_command():
+def statusline_command(quota_only=False):
     """给 statusLine 用：读缓存快照输出一行，不联网，保证渲染不卡顿。
 
     statusLine 每次刷新界面都会执行，不能在这里发网络请求；
@@ -781,6 +781,9 @@ def statusline_command():
 
     每个窗口画一条进度条，填充部分 = 已消耗的额度，配上已用百分比。
     光看「剩 92%」不容易判断消耗了多少，条形一眼能看出用了多少。
+
+    quota_only=True 时只输出配额片段（不带「配额」前缀），供 statusline.sh
+    拼进 claude-hud 的输出行里。
     """
     path = snapshot_path()
     try:
@@ -806,7 +809,8 @@ def statusline_command():
         hint = _age_hint(age)
         if hint:
             chunks.append(hint)
-    print("配额 " + " | ".join(chunks))
+    text = " | ".join(chunks)
+    print(text if quota_only else "配额 " + text)
     return 0
 
 
@@ -1020,8 +1024,8 @@ def start_refresher():
 def main():
     if "--check" in sys.argv:
         return check_command()
-    if "--statusline" in sys.argv:
-        return statusline_command()
+    if "--statusline" in sys.argv or "--quota-only" in sys.argv:
+        return statusline_command(quota_only="--quota-only" in sys.argv)
     if "--refresh-loop" in sys.argv:
         refresh_loop()
         return 0

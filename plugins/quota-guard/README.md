@@ -35,16 +35,32 @@ Claude Code 在第三方套餐（MiniMax 编程套餐 / 智谱 GLM / Kimi For Co
 效果：
 
 ```
-配额 5h █░░░░░░░░░ 8% (4h44m) | 1周 ██████░░░░ 62% (4d16h)
+[Opus | MiniMax]
+Context █████░░░░░ 45% │ 配额 5h ████░░░░░░ 41% (3h57m) | 1周 ███████░░░ 66% (4d15h)
+1 CLAUDE.md | 1 MCPs │ 17 hooks
 ```
+
+claude-hud 的信息全保留，配额进度条接在它原来放 Usage 的位置。
 
 进度条的填充部分是**已消耗**的额度，后面跟已用百分比，括号里是恢复倒计时。颜色随用量变化：低于 50% 绿色，过半黄色，80% 以上红色（跟插件登记定时任务的阈值一致）。
 
 脚本只读本地快照、不联网，界面刷新不会卡顿。
 
-**代价**：状态栏槽位全局唯一，这样配置会让 claude-hud 失效，模型、上下文、git、工具等信息都不再显示。
+**需要把 claude-hud 的 Usage 行关掉**，否则配额会显示两遍。改 `~/.claude/plugins/claude-hud/config.json`：
 
-### 方式 B：接入 claude-hud（不抢状态栏，但 5 小时数字各 session 不一致）
+```json
+{
+  "display": {
+    "showUsage": false
+  }
+}
+```
+
+它那行取的是 Claude Code 自己缓存的官方额度（各 session 还不一样），插件这行才是真实套餐配额。
+
+claude-hud 找不到时（没装或启动器不在）自动退化成只显示配额。
+
+### 方式 B：只接入 claude-hud（不抢状态栏，但 5 小时数字各 session 不一致）
 
 claude-hud 提供 `display.externalUsagePath`，会读取一个标准 rate-limit 快照文件来显示 5 小时与 7 天窗口。本插件会自动维护这个快照文件。
 
@@ -66,6 +82,8 @@ claude-hud 提供 `display.externalUsagePath`，会读取一个标准 rate-limit
 - `externalUsagePath`：指向本插件写的快照文件。这个路径必须与本插件实际写入的位置一致，否则状态栏不显示配额。
 - `externalUsageFreshnessMs`：快照有效期（毫秒）。claude-hud 默认只有 5 分钟，快照过期就不显示；这里放宽到 15 分钟，与本插件的刷新间隔匹配。
 - `sevenDayThreshold`：周窗口的显示阈值。claude-hud 默认只在周用量 ≥80% 时才显示 7 天窗口，设为 `0` 表示始终显示。
+
+注意这套配置里的 `showUsage: true` 与方式 A 要求的 `showUsage: false` 是**互斥**的：用了方式 A 就把它关掉，否则配额显示两遍；用方式 B 就开着。
 
 效果：
 

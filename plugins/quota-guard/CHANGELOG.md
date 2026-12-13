@@ -201,7 +201,36 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 
 **实测**：项目 A、B 各登记任务，A 跑 hook 不清 B 的记录；A 跑 `--check` 不列 B 的任务，B 跑 `--check` 列自己的。
 
-#### 18. 状态栏加了进度条（用户要求）
+#### 18. 状态栏同时显示 claude-hud 与配额（用户要求）
+
+之前为了绕开 claude-hud「stdin 优先」的硬编码，状态栏换成了插件自己的脚本，
+claude-hud 被完全挤掉——模型、上下文、git、工具这些信息都没了。
+
+**做法**：让插件脚本去调 claude-hud，把它的输出原样保留，配额进度条接在第二行末尾
+（就是 claude-hud 原来放 Usage 的位置）。claude-hud 的 `display.showUsage` 关掉，
+避免配额显示两遍——它那行取的是 Claude Code 自己缓存的官方额度，各 session 还不一样。
+
+**踩到的两个坑**：
+
+1. **不能用 `CLAUDE_CONFIG_DIR` 指向临时目录来关 Usage**。claude-hud 的
+   `config.json` 和它的缓存目录（`config-cache` / `transcript-cursors`）都在 config 目录下，
+   换目录会让它丢掉「1 CLAUDE.md │ 1 MCPs │ 17 hooks」那行。要改它自己的
+   `config.json` 本体。
+2. **claude-hud 的 stdin 是一次性的**。它是 statusLine 命令的 stdin，
+   管道里只能有一个消费者。脚本里让 claude-hud 直接读脚本的 stdin（不重定向），
+   配额用子进程单独取，两者再由末端的 python 拼起来。
+
+**实测**（真实交互会话）：
+
+```
+[Opus | MiniMax]
+Context █████░░░░░ 45% │ 配额 5h ████░░░░░░ 41% (3h57m) | 1周 ███████░░░ 66% (4d15h)
+1 CLAUDE.md | 1 MCPs │ 17 hooks
+```
+
+claude-hud 找不到时（没装或启动器不在）自动退化成只显示配额。
+
+#### 19. 状态栏加了进度条（用户要求）
 
 原来只显示「5h 剩 92%」这样的数字，看不出消耗了多少。加一条进度条，填充部分 = 已消耗的额度：
 
@@ -211,7 +240,7 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 
 颜色随用量变：低于 50% 绿色，过半黄色，80% 以上红色（跟登记定时任务的阈值一致）。
 
-#### 19. 关于「配额数字与真实消耗对不上」的调研
+#### 20. 关于「配额数字与真实消耗对不上」的调研
 
 用户反馈状态栏的 5h 数字与真实消耗差距很大，怀疑拿不到真实 token 消耗。查证结果：
 
@@ -242,13 +271,14 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 
 | 文件 | 改动 |
 | --- | --- |
-| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar` / `withdraw_task`；任务记录改为按项目+会话存；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
-| `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar` / `withdraw_task`；新增 `--quota-only` 只输出配额片段；任务记录改为按项目+会话存；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
+| `plugins/quota-guard/scripts/statusline.sh` | 改为调用 claude-hud 并把配额进度条拼进它的输出；claude-hud 找不到时退化成只显示配额 |
 | `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
 | `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |
 | `plugins/quota-guard/CHANGELOG.md` | 本文件 |
 | `.claude-plugin/marketplace.json` | `quota-guard` 条目版本 `0.2.0` → `0.3.0` |
 | `~/.claude/settings.json` | `statusLine` 改指本插件脚本，并加 `refreshInterval: 60`（原文件已备份） |
+| `~/.claude/plugins/claude-hud/config.json` | `display.showUsage` 改为 `false`（避免配额显示两遍） |
 
 ### 四、验证记录
 
