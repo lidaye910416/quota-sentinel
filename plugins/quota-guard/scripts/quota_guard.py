@@ -35,7 +35,8 @@ MARKER = "[quota-guard]"
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
 DEFAULT_RECHECK_INTERVAL = 1800  # UserPromptSubmit 复查节流间隔（秒）
-DEFAULT_REFRESH_INTERVAL = 240  # 后台刷新循环间隔（秒），需小于 claude-hud 的快照过期时间
+DEFAULT_REFRESH_INTERVAL = 60  # 后台刷新循环间隔（秒）。与状态栏的 refreshInterval 对齐：
+# 间隔越短，各 session 读到同一份快照的机会越大（读到不同快照就会显示差几个百分点）
 DEFAULT_REFRESH_IDLE_TIMEOUT = 7200  # 后台刷新进程空闲退出阈值（秒）
 STALE_TASK_MS = 24 * 3600 * 1000  # 其它会话遗留任务的清理阈值（24 小时）
 HTTP_TIMEOUT = 8
@@ -711,8 +712,34 @@ def statusline_command():
     if seven_used is not None:
         chunks.append("1周 %s %.0f%%%s" % (
             _bar(seven_used), seven_used, _reset_hint(seven.get("resets_at"))))
+    age = _snapshot_age(data)
+    if age is not None:
+        hint = _age_hint(age)
+        if hint:
+            chunks.append(hint)
     print("配额 " + " | ".join(chunks))
     return 0
+
+
+def _snapshot_age(data):
+    """快照写了多久以前（秒）。读不出返回 None。"""
+    updated = data.get("updated_at")
+    if not updated:
+        return None
+    try:
+        target = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return max(0, int(time.time() - target.timestamp()))
+
+
+def _age_hint(age_seconds):
+    """快照年龄的提示。数据旧了就标出来，免得看着像实时值。"""
+    if age_seconds < 120:
+        return ""
+    if age_seconds < 300:
+        return "\033[33m(%d 秒前)\033[0m" % age_seconds
+    return "\033[31m(%d 分钟前)\033[0m" % (age_seconds // 60)
 
 
 BAR_WIDTH = 10

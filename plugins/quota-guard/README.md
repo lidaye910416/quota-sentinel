@@ -136,7 +136,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check
 | --- | --- | --- |
 | `QUOTA_GUARD_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」，触发登记 |
 | `QUOTA_GUARD_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |
-| `QUOTA_GUARD_REFRESH_INTERVAL` | `240` | 后台刷新循环间隔（秒），需小于 claude-hud 的快照有效期 |
+| `QUOTA_GUARD_REFRESH_INTERVAL` | `60` | 后台刷新循环间隔（秒）。与状态栏的 `refreshInterval` 对齐，间隔越短，各 session 读到同一份快照的机会越大 |
 | `QUOTA_GUARD_REFRESH_IDLE_TIMEOUT` | `7200` | 后台刷新进程空闲退出阈值（秒） |
 | `QUOTA_GUARD_SNAPSHOT_PATH` | `~/.claude/plugin-data/quota-guard/usage-snapshot.json` | 快照文件路径 |
 | `QUOTA_GUARD_NO_REFRESHER` | 未设置 | 设为任意值可禁用后台刷新进程 |
