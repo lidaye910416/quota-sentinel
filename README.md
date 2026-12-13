@@ -1,4 +1,4 @@
-# quota-guard
+# quota-sentinel
 
 读取当前正在使用的 Claude Code 大模型套餐的 **5 小时限额**与**一周限额**，在状态栏显示额度，估算 5 小时窗口的恢复时刻，并在 Claude Code 的定时任务队列里自动登记一次性提醒。
 
@@ -12,6 +12,39 @@ Claude Code 在第三方套餐（MiniMax 编程套餐 / 智谱 GLM / Kimi For Co
 
 额度充裕时不产生任何定时任务、不弹任何提示，对日常使用无感。
 
+## 安装
+
+```bash
+claude plugin marketplace add lidaye910416/quota-sentinel
+claude plugin install quota-sentinel@quota-sentinel
+```
+
+装完在 Claude Code 里用 `/quota-sentinel:quota` 查当前额度。
+
+<details>
+<summary>从 quota-guard 迁移（2025-12 之前用的是旧名字）</summary>
+
+插件从 `quota-guard` 改名成 `quota-sentinel`，插件 id、数据目录、环境变量都跟着变了：
+
+```bash
+# 先卸载旧的，再装新的（顺序反了卸载会找不到）
+claude plugin uninstall quota-guard@jasonlee-plugins
+claude plugin marketplace add lidaye910416/quota-sentinel
+claude plugin install quota-sentinel@quota-sentinel
+
+# 数据目录搬家，否则 claude-hud 读不到快照
+mv ~/.claude/plugin-data/quota-guard ~/.claude/plugin-data/quota-sentinel
+```
+
+还要手工改两处配置，否则会静默失效：
+
+- `~/.claude/settings.json` 的 `statusLine.command`：里面的绝对路径要改到新仓库的 `scripts/statusline.sh`
+- `~/.claude/plugins/claude-hud/config.json` 的 `display.externalUsagePath`：改成 `~/.claude/plugin-data/quota-sentinel/usage-snapshot.json`
+
+环境变量前缀也从 `QUOTA_GUARD_*` 变成了 `QUOTA_SENTINEL_*`。
+
+</details>
+
 ## 一、状态栏显示额度
 
 ### 方式 A：独立状态栏脚本（推荐）
@@ -22,7 +55,7 @@ Claude Code 在第三方套餐（MiniMax 编程套餐 / 智谱 GLM / Kimi For Co
 {
   "statusLine": {
     "type": "command",
-    "command": "bash \"/绝对路径/plugins/quota-guard/scripts/statusline.sh\"",
+    "command": "bash \"/绝对路径/scripts/statusline.sh\"",
     "refreshInterval": 60
   }
 }
@@ -70,7 +103,7 @@ claude-hud 提供 `display.externalUsagePath`，会读取一个标准 rate-limit
 {
   "display": {
     "showUsage": true,
-    "externalUsagePath": "~/.claude/plugin-data/quota-guard/usage-snapshot.json",
+    "externalUsagePath": "~/.claude/plugin-data/quota-sentinel/usage-snapshot.json",
     "externalUsageFreshnessMs": 900000,
     "sevenDayThreshold": 0
   }
@@ -100,10 +133,10 @@ Usage 5h ░░░░░░░░░░ 2% (resets in 4h 7m) | Weekly ███�
 在 Claude Code 里：
 
 ```
-/quota-guard:quota
+/quota-sentinel:quota
 ```
 
-插件命令带命名空间，需要写全 `/quota-guard:quota`。输出示例：
+插件命令带命名空间，需要写全 `/quota-sentinel:quota`。输出示例：
 
 ```
 MiniMax 编程套餐（国内）：
@@ -115,7 +148,7 @@ MiniMax 编程套餐（国内）：
 也可以在任意终端直接跑：
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check
 ```
 
 ## 三、自动登记定时任务
@@ -152,12 +185,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `QUOTA_GUARD_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」，触发登记 |
-| `QUOTA_GUARD_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |
-| `QUOTA_GUARD_REFRESH_INTERVAL` | `60` | 后台刷新循环间隔（秒）。与状态栏的 `refreshInterval` 对齐，间隔越短，各 session 读到同一份快照的机会越大 |
-| `QUOTA_GUARD_REFRESH_IDLE_TIMEOUT` | `7200` | 后台刷新进程空闲退出阈值（秒） |
-| `QUOTA_GUARD_SNAPSHOT_PATH` | `~/.claude/plugin-data/quota-guard/usage-snapshot.json` | 快照文件路径 |
-| `QUOTA_GUARD_NO_REFRESHER` | 未设置 | 设为任意值可禁用后台刷新进程 |
+| `QUOTA_SENTINEL_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」，触发登记 |
+| `QUOTA_SENTINEL_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |
+| `QUOTA_SENTINEL_REFRESH_INTERVAL` | `60` | 后台刷新循环间隔（秒）。与状态栏的 `refreshInterval` 对齐，间隔越短，各 session 读到同一份快照的机会越大 |
+| `QUOTA_SENTINEL_REFRESH_IDLE_TIMEOUT` | `7200` | 后台刷新进程空闲退出阈值（秒） |
+| `QUOTA_SENTINEL_SNAPSHOT_PATH` | `~/.claude/plugin-data/quota-sentinel/usage-snapshot.json` | 快照文件路径 |
+| `QUOTA_SENTINEL_NO_REFRESHER` | 未设置 | 设为任意值可禁用后台刷新进程 |
 
 凭据来源：进程环境变量优先，其次 `~/.claude/settings.json` 的 `env` 段（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`）。
 
@@ -173,11 +206,13 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check
 ## 七、目录结构
 
 ```
-quota-guard/
-├── .claude-plugin/plugin.json
-├── hooks/hooks.json
-├── commands/quota.md            # /quota-guard:quota 命令
-├── scripts/quota_guard.py       # 插件核心
+quota-sentinel/
+├── .claude-plugin/
+│   ├── marketplace.json         # 市场清单
+│   └── plugin.json              # 插件清单
+├── hooks/hooks.json             # SessionStart + UserPromptSubmit
+├── commands/quota.md            # /quota-sentinel:quota 命令
+├── scripts/quota_sentinel.py    # 插件核心
 ├── scripts/statusline.sh        # 独立状态栏脚本
 ├── README.md
 └── CHANGELOG.md

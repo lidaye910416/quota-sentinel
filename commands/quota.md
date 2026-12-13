@@ -8,7 +8,7 @@ allowed-tools: Bash
 
 用户请求查看当前大模型的套餐配额。下面的命令块已经执行完毕，请直接读取它的输出并如实转述。
 
-!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py" --check`
+!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check`
 
 ## 转述要求
 

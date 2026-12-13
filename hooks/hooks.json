@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py\" --session-start",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py\" --session-start",
             "timeout": 30
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/quota_guard.py\" --prompt-submit",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py\" --prompt-submit",
             "timeout": 30
           }
         ]

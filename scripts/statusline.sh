@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# quota-guard 状态栏：claude-hud 的信息 + 套餐配额进度条。
+# quota-sentinel 状态栏：claude-hud 的信息 + 套餐配额进度条。
 #
 # 用法（写进 ~/.claude/settings.json）：
 #   "statusLine": {
 #     "type": "command",
-#     "command": "bash \"/绝对路径/plugins/quota-guard/scripts/statusline.sh\""
+#     "command": "bash \"/绝对路径/plugins/quota-sentinel/scripts/statusline.sh\""
 #   }
 #
 # 注意：
 # - 必须写绝对路径。${CLAUDE_PLUGIN_ROOT} 只在插件自己的 settings.json 提供的
 #   命令里可用，用户 settings.json 里引用它不会展开。
 # - 配额只读本地缓存快照，不联网，保证界面刷新不卡顿。
-#   快照由后台刷新进程（quota_guard.py --refresh-loop）持续更新。
+#   快照由后台刷新进程（quota_sentinel.py --refresh-loop）持续更新。
 # - claude-hud 的 Usage 行要关掉（display.showUsage = false），否则配额会显示两遍：
 #   它那行取的是 Claude Code 自己缓存的官方额度，各 session 还不一致。
 #
@@ -47,7 +47,7 @@ if [ -n "$hud_launcher" ] && [ -f "$hud_launcher" ] && command -v node >/dev/nul
   node "$hud_launcher" 2>/dev/null
 else
   echo ""
-fi | QUOTA_SCRIPT="${script_dir}/quota_guard.py" python3 -c '
+fi | QUOTA_SCRIPT="${script_dir}/quota_sentinel.py" python3 -c '
 import os, subprocess, sys
 
 hud = [l for l in sys.stdin.read().split("\n") if l.strip()]

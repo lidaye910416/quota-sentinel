@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
-  "name": "quota-guard",
-  "version": "0.3.0",
+  "name": "quota-sentinel",
+  "version": "0.4.0",
   "description": "读取当前大模型的 5 小时与一周限额，在状态栏显示额度，估算恢复时刻并在定时任务队列里自动登记一次性提醒",
   "author": {
     "name": "jasonlee"

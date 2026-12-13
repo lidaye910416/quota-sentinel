@@ -1,0 +1,58 @@
+name: Bug 报告
+description: 报告 quota-sentinel 的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 出了什么问题
+      description: 期望的行为 vs 实际的行为
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 怎么复现
+      description: 完整的命令或操作步骤
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: 相关输出
+      description: 报错信息、`--check` 的输出、Claude Code 的 debug 日志片段
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Claude Code 版本
+      placeholder: claude --version
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: macOS 15.3
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: 用的哪家服务商
+      options:
+        - MiniMax 编程套餐
+        - 智谱 GLM
+        - Kimi For Coding
+        - 其它
+    validations:
+      required: true
+  - type: checkboxes
+    id: hud
+    attributes:
+      label: 其他
+      options:
+        - label: 我用的是 claude-hud 状态栏
+        - label: 我用的是插件自带的独立状态栏脚本

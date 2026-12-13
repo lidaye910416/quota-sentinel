@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""quota-guard：读取当前大模型的 5 小时限额，估算恢复时刻并在 Claude Code 定时任务队列里登记一次性提醒。
+"""quota-sentinel：读取当前大模型的 5 小时限额，估算恢复时刻并在 Claude Code 定时任务队列里登记一次性提醒。
 
 机制依据（claude.exe v2.1.337 逐字核实）：
 - 定时任务落盘在 <projectRoot>/.claude/scheduled_tasks.json；运行中的 Claude Code 用 chokidar 监听该文件，
@@ -29,8 +29,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
-PLUGIN_NAME = "quota-guard@jasonlee-plugins"
-MARKER = "[quota-guard]"
+PLUGIN_NAME = "quota-sentinel@quota-sentinel"
+MARKER = "[quota-sentinel]"
 
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
@@ -68,7 +68,7 @@ def plugin_data_dir():
     - 手动跑 --check / statusline 时环境里没有 CLAUDE_PLUGIN_DATA，
       跟着它走会写到另一个目录，读不到 hook 写的状态。
     """
-    base = os.path.join(os.path.expanduser("~"), ".claude", "plugin-data", "quota-guard")
+    base = os.path.join(os.path.expanduser("~"), ".claude", "plugin-data", "quota-sentinel")
     try:
         os.makedirs(base, exist_ok=True)
     except Exception:
@@ -624,7 +624,7 @@ def describe_quota(info):
 
 def snapshot_path():
     """rate-limit 快照文件路径，供 claude-hud 的 display.externalUsagePath 读取。"""
-    override = os.environ.get("QUOTA_GUARD_SNAPSHOT_PATH")
+    override = os.environ.get("QUOTA_SENTINEL_SNAPSHOT_PATH")
     if override:
         return os.path.abspath(os.path.expanduser(override))
     return os.path.join(plugin_data_dir(), "usage-snapshot.json")
@@ -697,12 +697,12 @@ def refresh_loop():
     """后台守护循环：定期刷新快照，供 claude-hud 的 externalUsagePath 读取。
 
     claude-hud 的 externalUsageFreshnessMs 默认 5 分钟，快照过期就不再显示，
-    因此需要一个持续刷新的进程。用法：quota_guard.py --refresh-loop
+    因此需要一个持续刷新的进程。用法：quota_sentinel.py --refresh-loop
 
     空闲超过 idle_timeout 秒没有任何 hook 活动就自行退出，避免插件停用后进程残留。
     """
-    interval = float(os.environ.get("QUOTA_GUARD_REFRESH_INTERVAL", DEFAULT_REFRESH_INTERVAL))
-    idle_timeout = float(os.environ.get("QUOTA_GUARD_REFRESH_IDLE_TIMEOUT", DEFAULT_REFRESH_IDLE_TIMEOUT))
+    interval = float(os.environ.get("QUOTA_SENTINEL_REFRESH_INTERVAL", DEFAULT_REFRESH_INTERVAL))
+    idle_timeout = float(os.environ.get("QUOTA_SENTINEL_REFRESH_IDLE_TIMEOUT", DEFAULT_REFRESH_IDLE_TIMEOUT))
     # 独占一个运行锁：多个 session 同时启动时，可能有多个刷新进程被拉起来。
     # O_EXCL 保证只有一个能拿到锁，其余立刻退出——否则几个进程一起打配额接口，
     # 白白多花配额还抢同一个快照文件。
@@ -884,9 +884,9 @@ def check_command():
     env = load_settings()
     info, provider, error = query_quota(env)
     if error:
-        print("[quota-guard] %s" % error)
+        print("[quota-sentinel] %s" % error)
         return 1
-    print("[quota-guard] %s" % info["label"])
+    print("[quota-sentinel] %s" % info["label"])
     print("  5 小时限额剩余：%.1f%%（%s）" % (
         info["remaining_percent"],
         "已耗尽" if info.get("exhausted") else "正常",
@@ -969,7 +969,7 @@ def refresher_running():
 def start_refresher():
     """拉起后台刷新进程，让快照持续更新（供 claude-hud 状态栏显示）。
 
-    用法：python3 quota_guard.py --refresh-loop
+    用法：python3 quota_sentinel.py --refresh-loop
     已在运行则不重复拉起。
 
     pid 文件由子进程自己写（refresh_loop 启动时登记），父进程不写——
@@ -978,7 +978,7 @@ def start_refresher():
     多个 session 同时启动时，hook 会并发跑。单纯「读 pid 文件判断」有竞态：
     两个 hook 都读到「没在跑」就都去拉一个进程。这里用 O_EXCL 原子创建锁文件互斥。
     """
-    if os.environ.get("QUOTA_GUARD_NO_REFRESHER"):
+    if os.environ.get("QUOTA_SENTINEL_NO_REFRESHER"):
         return None
     if refresher_running():
         return None
@@ -1061,8 +1061,8 @@ def main():
     now = time.time()
     if _prune_session_tasks(state, project_root):
         write_state(state)
-    interval = float(os.environ.get("QUOTA_GUARD_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
-    threshold = float(os.environ.get("QUOTA_GUARD_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
+    interval = float(os.environ.get("QUOTA_SENTINEL_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
+    threshold = float(os.environ.get("QUOTA_SENTINEL_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
 
     # UserPromptSubmit 做节流，避免每次提问都打一次配额接口。
     if event == "UserPromptSubmit":
@@ -1076,7 +1076,7 @@ def main():
         state["last_check_at"] = now
         state["last_error"] = error
         write_state(state)
-        sys.stderr.write("[quota-guard] %s\n" % error)
+        sys.stderr.write("[quota-sentinel] %s\n" % error)
         return 0
 
     reset_at = info.get("reset_at")
@@ -1106,12 +1106,12 @@ def main():
         return 0
 
     if not reset_at:
-        sys.stderr.write("[quota-guard] 额度接近上限但接口未给出恢复时刻，无法登记定时任务\n")
+        sys.stderr.write("[quota-sentinel] 额度接近上限但接口未给出恢复时刻，无法登记定时任务\n")
         return 0
 
     lead = reset_at / 1000.0 - now
     if lead < DEFAULT_MIN_LEAD_SECONDS:
-        sys.stderr.write("[quota-guard] 距离恢复仅 %.0f 秒，本轮不登记定时任务\n" % lead)
+        sys.stderr.write("[quota-sentinel] 距离恢复仅 %.0f 秒，本轮不登记定时任务\n" % lead)
         return 0
 
     cron, target = build_cron(reset_at)
@@ -1130,7 +1130,7 @@ def main():
         sys.stderr.write(message + "\n")
         emit_hook_message(message)
     elif action == "failed":
-        sys.stderr.write("[quota-guard] 写入定时任务失败\n")
+        sys.stderr.write("[quota-sentinel] 写入定时任务失败\n")
     return 0
 
 
@@ -1138,5 +1138,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:  # 插件不得打断会话
-        sys.stderr.write("[quota-guard] 未处理异常：%s\n" % exc)
+        sys.stderr.write("[quota-sentinel] 未处理异常：%s\n" % exc)
         sys.exit(0)

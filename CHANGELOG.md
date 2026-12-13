@@ -1,6 +1,52 @@
-# quota-guard 修改说明
+# quota-sentinel 修改说明
 
-插件版本：`0.3.0`　　文档版本：`v2.1`　　日期：2026-12-13
+插件版本：`0.4.0`　　文档版本：`v2.2`　　日期：2026-12-13
+
+---
+
+## v2.2（对应插件 v0.4.0）
+
+### 一、这次做了什么
+
+插件从 `quota-guard` 改名成 `quota-sentinel`，并从 `jasonlee-plugins` 市场拆出来，成为独立仓库。
+
+### 二、改名的连带影响
+
+| 项目 | 改前 | 改后 |
+| --- | --- | --- |
+| 插件名 | `quota-guard` | `quota-sentinel` |
+| 插件 id | `quota-guard@jasonlee-plugins` | `quota-sentinel@quota-sentinel` |
+| 命令名 | `/quota-guard:quota` | `/quota-sentinel:quota` |
+| 数据目录 | `~/.claude/plugin-data/quota-guard/` | `~/.claude/plugin-data/quota-sentinel/` |
+| 环境变量 | `QUOTA_GUARD_*` | `QUOTA_SENTINEL_*` |
+| 核心脚本 | `scripts/quota_guard.py` | `scripts/quota_sentinel.py` |
+
+**改名理由**：`quota-guard` 只说「守配额」，听不出「显示额度 + 智能定时提醒」这两件事。
+
+### 三、迁移步骤
+
+见仓库 README 的「从 quota-guard 迁移」一节。要点：先卸载旧插件再装新的、数据目录搬家、
+改 `~/.claude/settings.json` 的 `statusLine.command` 与 claude-hud 的 `externalUsagePath`。
+
+### 四、已知影响
+
+`PLUGIN_NAME` 这个字段会写进 `scheduled_tasks.json` 的 `plugin` 字段，插件靠它认领自己的定时任务。
+改名后，**改名前登记的任务不会被新插件认领**——列不出来，也撤销不了。那些是一次性提醒，
+仍会触发一次，影响很小。
+
+### 五、其余文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `.claude-plugin/marketplace.json` | 新建。市场名 `quota-sentinel`，只有本插件一条 |
+| `.claude-plugin/plugin.json` | `name` 改 `quota-sentinel`，`version` 0.3.0 → 0.4.0 |
+| `scripts/quota_sentinel.py` | 改名 + 全文替换 |
+| `scripts/statusline.sh` | 改名 + 全文替换 |
+| `hooks/hooks.json`、`commands/quota.md` | 全文替换 |
+| `README.md` | 全文替换 + 新增安装与迁移章节 |
+| `LICENSE`、`.gitignore` | 从原仓库复制 |
+
+**下面各版本的历史条目保留 `quota-guard` 这个旧名**——那是当时的事实。
 
 ---
 

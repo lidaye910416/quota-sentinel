@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 语法检查
+        run: python3 -m py_compile scripts/quota_sentinel.py
+
+      - name: 插件清单校验
+        run: |
+          # marketplace.json 与 plugin.json 是 JSON，用标准库解析即可；
+          # `claude plugin validate` 需要 Claude Code 环境，CI 上跑不了。
+          python3 - <<'PY'
+          import json, pathlib
+          for path in pathlib.Path(".claude-plugin").glob("*.json"):
+              data = json.loads(path.read_text())
+              assert data.get("name"), f"{path} 缺少 name"
+              print(f"{path} OK")
+          PY
+
+      - name: 快照路径与插件名一致
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          manifest = json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text())
+          plugin = json.loads(pathlib.Path(".claude-plugin/plugin.json").read_text())
+          source = manifest["plugins"][0]
+          assert source["name"] == plugin["name"], "市场条目与插件清单的名字不一致"
+          assert source["version"] == plugin["version"], "市场条目与插件清单的版本不一致"
+          assert source["source"] == "./", "本仓库是单插件仓库，source 必须是 ./"
+          print("清单一致")
+          PY
