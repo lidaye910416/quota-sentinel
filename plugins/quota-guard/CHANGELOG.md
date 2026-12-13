@@ -96,6 +96,14 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 
 **修复**：`--check` 增加任务列表，只列本插件登记的任务（别的插件和用户自己的任务不关我们的事）。项目根从 `state.json` 里取，找不到再退回 cwd。
 
+#### 11. 插件写的 `createdByPid` 会冲掉 Claude Code 的认领凭据（中）
+
+任务被 Claude Code 认领后，它会补上 `createdByPid`（自己的进程号）与 `createdByProcStart`（启动时刻）——这两个字段是它判断「这是我的任务」的依据（`kos()`：进程号相同且启动时刻匹配）。
+
+插件在写任务时也写了 `createdByPid`，值是 **Python hook 进程自己的 pid**，重写文件时就把 Claude Code 补的值冲掉了，认领失效。
+
+**修复**：插件不再写 `createdByPid` / `createdByProcStart`，这两个字段留给 Claude Code 认领时自己补。重写文件时保留其它会话任务原有的字段不动。
+
 ### 三、改动的已有文件
 
 | 文件 | 改动 |
@@ -126,6 +134,7 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 | 子目录也能找到任务 | 在插件子目录跑 `--check` | 通过，项目根从 state 取 |
 | 过期 task_id 清理 | state 里有 task_id，跑一次额度正常的 hook | 通过，task_id / task_cron 被清掉 |
 | 多 session 一致 | 两个进程并行跑状态栏脚本 | 通过，输出完全相同 |
+| pid 字段处理 | 造一个别的会话已认领的任务（带 pid），再登记新任务 | 通过，别的会话的 pid 保留，新任务不写 pid |
 
 ### 五、还没做的
 

@@ -471,9 +471,12 @@ def upsert_task(project_root, session_id, cron, prompt):
         }
         # createdBySessionId 必须是当前会话，任务才会在本会话被认领执行；
         # 取不到 session id 时直接省略，交给租约判定兜底，避免任务永远不触发。
+        #
+        # 不写 createdByPid / createdByProcStart：那是 Claude Code 认领任务时补的
+        # （记的是它自己的进程号与启动时刻），写了我们的进程号会把它冲掉，
+        # 认领就失效了。
         if session_id:
             task["createdBySessionId"] = session_id
-            task["createdByPid"] = os.getpid()
         keep.append(task)
         try:
             write_tasks(path, keep)
