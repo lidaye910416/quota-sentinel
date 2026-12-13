@@ -797,6 +797,9 @@ def start_refresher():
 
     用法：python3 quota_guard.py --refresh-loop
     已在运行则不重复拉起。
+
+    pid 文件由子进程自己写（refresh_loop 启动时登记），父进程不写——
+    两边都写会互相覆盖，pid 文件里的 pid 就不一定是真正在跑的那个。
     """
     if os.environ.get("QUOTA_GUARD_NO_REFRESHER"):
         return None
@@ -814,11 +817,11 @@ def start_refresher():
     except Exception as exc:
         sys.stderr.write("%s 后台刷新进程启动失败：%s\n" % (MARKER, exc))
         return None
-    try:
-        with open(refresher_pid_path(), "w", encoding="utf-8") as fh:
-            fh.write(str(proc.pid))
-    except Exception:
-        pass
+    # 等子进程自己登记 pid，否则紧接着来的下一个 hook 会看不到「已在跑」而重复拉起。
+    for _ in range(20):
+        if refresher_running():
+            break
+        time.sleep(0.1)
     return proc.pid
 
 
