@@ -139,7 +139,13 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 ### 五、还没做的
 
 - 智谱与 Kimi 仍**没有真实接口联调**（本机无对应账号）。本轮的解析修正都是拿构造的模拟响应对着 CC Switch 源码逐条核的，换到这两家前建议先跑 `--check` 验证字段解析。
-- **一次性任务的端到端触发尚未在真实会话里看到结果**：确认了任务需要写 `createdBySessionId`（= 当前会话 id，缺了则永远不触发）、Claude Code 会补上 `createdByPid` 与 `createdByProcStart`（说明认领链走通）、文件监听器只在「会话启动时该文件已有任务」的情况下才挂上（所以插件的 SessionStart hook 必须赶在调度器启动前写任务）。但触发时刻把提示投进会话这一步还没观察到。
+- **一次性任务的端到端触发尚未在真实会话里看到结果**。机制已查清：
+  - 任务必须写 `createdBySessionId` = 当前会话 id，缺了则永远不触发
+  - Claude Code 认领后会补 `createdByPid` 与 `createdByProcStart`（本轮已修掉插件冲掉这两个字段的问题）
+  - **文件监听器只在「会话启动时该文件里已有任务」时挂上**，所以插件的 SessionStart hook 必须赶在调度器启动前写任务（插件本身满足这个条件）
+  - 官方文档写明 session-scoped 任务 "Requires open session: Yes"——`claude -p` 这种一次性会话在任务到点前就退出了，不会投递
+
+  剩下的只有在真实使用中观察：额度真的接近耗尽时，看任务到点有没有把提醒投进会话。
 - 各 session 一致性只在本插件的独立状态栏下成立；切回 claude-hud 则 5 小时数字仍各 session 不同（上游硬编码优先级，插件层面无解）。
 
 ---
