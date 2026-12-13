@@ -185,7 +185,23 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 - 两个会话各登记一个，A 恢复 → 只撤 A，B 保留
 - 完整生命周期：登记 → 撤销 → 再登记 → 再撤销，每一步都干净
 
-#### 17. 状态栏加了进度条（用户要求）
+#### 17. 多项目共用一份 state，任务列表会串项目（低）
+
+`state.json` 是全局单份（Claude Code 的插件数据目录语义就是「一个插件一个目录，所有项目共用」）。
+`print_registered_tasks()` 原本优先取 `state["project_root"]` 来定位任务文件——那个值会被最后写入的
+会话覆盖。在项目 A 目录跑 `/quota-guard:quota`，列出的是项目 B 的任务。
+
+同一根源还带来第二个问题：`_prune_session_tasks()` 按当前项目根读任务文件，但 state 里的记录包含
+所有项目的会话，A 项目的清理会把 B 项目的记录一起删掉——B 的任务文件还在，记录没了，额度恢复时撤不掉。
+
+**修复**：
+
+- `print_registered_tasks()` 改用 `project_root_from_hook({})` 按当前目录定位，不读 state 里那个全局值
+- 任务记录改成按项目分组 `state["tasks"][project_root][session_id]`，清理只动当前项目
+
+**实测**：项目 A、B 各登记任务，A 跑 hook 不清 B 的记录；A 跑 `--check` 不列 B 的任务，B 跑 `--check` 列自己的。
+
+#### 18. 状态栏加了进度条（用户要求）
 
 原来只显示「5h 剩 92%」这样的数字，看不出消耗了多少。加一条进度条，填充部分 = 已消耗的额度：
 
@@ -195,7 +211,7 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 
 颜色随用量变：低于 50% 绿色，过半黄色，80% 以上红色（跟登记定时任务的阈值一致）。
 
-#### 18. 关于「配额数字与真实消耗对不上」的调研
+#### 19. 关于「配额数字与真实消耗对不上」的调研
 
 用户反馈状态栏的 5h 数字与真实消耗差距很大，怀疑拿不到真实 token 消耗。查证结果：
 
@@ -226,7 +242,7 @@ state 里的记录就成了过期的，留着会让撤销逻辑去找一个不�
 
 | 文件 | 改动 |
 | --- | --- |
-| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar` / `withdraw_task`；任务记录改为按会话存；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
+| `plugins/quota-guard/scripts/quota_guard.py` | 新增 `to_float` / `_reset_hint` / `print_registered_tasks` / `_bar` / `withdraw_task`；任务记录改为按项目+会话存；刷新进程加运行锁与信号清理；修 MiniMax 周桶状态判定、智谱兜底与 `type` 处理、Kimi `usages` 段、快照路径分离、状态目录统一、过期 task_id 清理；状态栏输出改为进度条 + 已用百分比 + 恢复倒计时 |
 | `plugins/quota-guard/scripts/statusline.sh` | 注释更新（绝对路径要求、与 claude-hud 互斥） |
 | `plugins/quota-guard/.claude-plugin/plugin.json` | 版本 `0.2.0` → `0.3.0` |
 | `plugins/quota-guard/README.md` | 两种状态栏接入方式重排（独立脚本升为方式 A），补充路径要求与「5h 各 session 不一致」的原因说明；补充三家字段口径修正 |

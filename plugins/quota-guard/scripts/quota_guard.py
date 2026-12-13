@@ -489,34 +489,41 @@ def upsert_task(project_root, session_id, cron, prompt):
     return "failed", None
 
 
-def _session_tasks(state):
-    """state 里按会话记录的任务表。多个 session 共用一份 state，得按会话分开记，
-    否则一个会话登记的任务会被另一个会话覆盖，撤销时找错对象。"""
+def _session_tasks(state, project_root):
+    """state 里某个项目下按会话记录的任务表。
+
+    两层分组是必要的：state.json 是全局单份，多项目共用。
+    只按会话分组的话，一个项目的清理会误删另一个项目的记录。
+    """
     tasks = state.get("tasks")
     if not isinstance(tasks, dict):
         tasks = {}
         state["tasks"] = tasks
-    return tasks
+    per_project = tasks.get(project_root)
+    if not isinstance(per_project, dict):
+        per_project = {}
+        tasks[project_root] = per_project
+    return per_project
 
 
-def _session_task(state, session_id):
+def _session_task(state, project_root, session_id):
     """本会话登记的任务记录，没有就返回 None。"""
     if not session_id:
         return None
-    entry = _session_tasks(state).get(session_id)
+    entry = _session_tasks(state, project_root).get(session_id)
     return entry if isinstance(entry, dict) else None
 
 
-def _remember_session_task(state, session_id, task_id, cron):
+def _remember_session_task(state, project_root, session_id, task_id, cron):
     if not session_id:
         return
-    _session_tasks(state)[session_id] = {"id": task_id, "cron": cron}
+    _session_tasks(state, project_root)[session_id] = {"id": task_id, "cron": cron}
 
 
-def _forget_session_task(state, session_id):
+def _forget_session_task(state, project_root, session_id):
     if not session_id:
         return
-    _session_tasks(state).pop(session_id, None)
+    _session_tasks(state, project_root).pop(session_id, None)
 
 
 def _prune_session_tasks(state, project_root):
@@ -524,8 +531,10 @@ def _prune_session_tasks(state, project_root):
 
     任务被 Claude Code 触发后会自动从文件里删掉，state 里的记录就成了过期的，
     留着会让撤销逻辑去找一个不存在的任务。
+
+    只清当前项目的——别的项目的任务文件不在这个路径下，清了就是误删。
     """
-    tasks = _session_tasks(state)
+    tasks = _session_tasks(state, project_root)
     if not tasks:
         return False
     alive = set(t.get("id") for t in read_tasks(tasks_file(project_root))
@@ -896,10 +905,11 @@ def print_registered_tasks():
     命令说明里承诺了「已登记的配额恢复定时任务」，这里把它兑现。
     只列本插件的；别的插件或用户自己登记的任务不关我们的事。
 
-    任务文件在项目根下。手动跑 --check 时 cwd 未必是项目根，
-    所以先看 state 里记住的项目根，找不到再退回 cwd。
+    任务文件在项目根下。这里按当前目录定位项目根，不用 state 里记的那个——
+    state.json 是全局单份，多项目共用，里面记的 project_root 会被最后写入的
+    会话覆盖，在 A 项目里跑就会列出 B 项目的任务。
     """
-    root = read_state().get("project_root") or project_root_from_hook({})
+    root = project_root_from_hook({})
     path = tasks_file(root)
     tasks = [t for t in read_tasks(path) if isinstance(t, dict) and t.get("plugin") == PLUGIN_NAME]
     if not tasks:
@@ -1076,7 +1086,6 @@ def main():
         "last_weekly_reset_at": info.get("weekly_reset_at"),
         "last_label": info.get("label"),
         "last_error": None,
-        "project_root": project_root,
     })
     write_state(state)
     write_snapshot(info)
@@ -1085,10 +1094,10 @@ def main():
     if not near_limit:
         # 额度已恢复：撤销本会话登记的提醒任务，并清掉 state 里的记录。
         # 不撤销的话，那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
-        mine = _session_task(state, session_id)
+        mine = _session_task(state, project_root, session_id)
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
-            _forget_session_task(state, session_id)
+            _forget_session_task(state, project_root, session_id)
             write_state(state)
         return 0
 
@@ -1108,7 +1117,7 @@ def main():
     prompt = build_prompt(info, remaining, format_reset(info))
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
     if action == "created":
-        _remember_session_task(state, session_id, task_id, cron)
+        _remember_session_task(state, project_root, session_id, task_id, cron)
         write_state(state)
         message = (
             "%s 5 小时限额接近耗尽：%s。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
