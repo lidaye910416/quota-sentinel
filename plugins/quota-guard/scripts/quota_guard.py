@@ -612,6 +612,13 @@ def refresh_loop():
     """
     interval = float(os.environ.get("QUOTA_GUARD_REFRESH_INTERVAL", DEFAULT_REFRESH_INTERVAL))
     idle_timeout = float(os.environ.get("QUOTA_GUARD_REFRESH_IDLE_TIMEOUT", DEFAULT_REFRESH_IDLE_TIMEOUT))
+    # 自己登记 pid：手动起这个进程时也要能被下次 hook 认出来，
+    # 否则 hook 看到旧 pid 已死会再拉一个，变成两个刷新进程。
+    try:
+        with open(refresher_pid_path(), "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+    except Exception:
+        pass
     while True:
         if idle_seconds() > idle_timeout:
             sys.stderr.write("%s 长时间空闲，后台刷新进程退出\n" % MARKER)

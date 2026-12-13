@@ -104,6 +104,13 @@ claude-hud 的这段优先级是硬编码的，没有配置开关能改。
 
 **修复**：插件不再写 `createdByPid` / `createdByProcStart`，这两个字段留给 Claude Code 认领时自己补。重写文件时保留其它会话任务原有的字段不动。
 
+#### 12. 手动起的刷新进程不被识别，会被再拉一个（低）
+
+pid 文件只由 `start_refresher()` 写。手动跑 `quota_guard.py --refresh-loop` 起的进程不登记自己，
+下次 hook 检查时看到 pid 文件里的旧 pid 已死，判断「没在跑」就再拉一个，变成两个刷新进程。
+
+**修复**：刷新进程启动时自己写 pid 文件。
+
 ### 三、改动的已有文件
 
 | 文件 | 改动 |
