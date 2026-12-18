@@ -43,6 +43,9 @@ fix(quota-sentinel): 额度恢复后撤销提醒任务
 python3 -m py_compile scripts/quota_sentinel.py
 bash -n scripts/statusline.sh
 
+# 速率计算与耗尽预测的自检（12 条断言，纯 stdlib 不联网）
+python3 scripts/test_quota_sentinel.py
+
 # 真实配额查询（需要本机有第三方套餐的 token）
 python3 scripts/quota_sentinel.py --check
 
@@ -88,3 +91,24 @@ print(qs.query_minimax("token", True))
 - **绝不写 `createdByPid` / `createdByProcStart`**，那是 Claude Code 认领任务时自己补的，
   写了会把它认领的依据冲掉
 - 任务必须写 `createdBySessionId`（= 当前会话 id），缺了这个字段任务永远不触发
+
+## 定时任务机制的硬约束（2026-12-18 实测）
+
+下面三条是实测的（不是文档推断），改这块逻辑前先读一遍：
+
+- **调度器只在会话启动时任务文件非空才启动**。debug 日志里
+  `[ScheduledTasks] scheduler start() — enabled=false, hasTasks=false` 对比 `hasTasks=true`。
+  会话运行中往任务文件里写的任务，运行中的会话**不接管**——`createdByPid` 一直是 null，到点也不 fire。
+- **`createdBySessionId` 必须等于当前活跃会话的 id**。对照实验：等于当前会话 → 认领；
+  一个不存在的 id → 不认领；另一个**真实存在**的会话 id → 也不认领。
+- **SessionStart hook 跑在调度器启动之前**（日志相邻两行相差 12 毫秒）。hook 写完任务文件，
+  调度器随后启动时读到 `hasTasks=true`，于是挂上监听器。
+
+推论（两条都是架构约束，不是实现偷懒）：
+
+1. **只有 SessionStart 登记的任务会被投递**。`Stop` 与 `UserPromptSubmit` 跑在会话运行中，
+   登记了也接不住——所以这两个 hook 只发 `systemMessage` 提示，登记留给下一次会话。
+2. **后台刷新进程不能做任务判定**。它没有 session id，写不出能被认领的任务。
+   它只负责写快照和记采样。
+
+改这块之前先确认自己在改什么：把「运行中登记 → 到点投递」当成能work的，是这条链路上最大的误解。

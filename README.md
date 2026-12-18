@@ -153,14 +153,44 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check
 
 ## 三、自动登记定时任务
 
-`SessionStart` hook 运行探测脚本，按 `ANTHROPIC_BASE_URL` 判定服务商，查询 5 小时与一周配额。
+判定不是「等额度掉到阈值才反应」，而是**预测这个窗口会不会耗尽额度**。
 
-- 5 小时剩余 ≤ **20%** 或状态为「已耗尽」时，把一个一次性任务写进 `<项目根>/.claude/scheduled_tasks.json`。
-- Claude Code 通过文件监听自动重载该文件并安排触发，无需重启会话。
-- 登记成功时，会在会话里弹一条提醒（Claude Code hook 契约里的 `systemMessage`，官方语义是「Display a message to the user」），告知已登记的触发时刻。
-- 触发时向会话投喂一条提示，让 Claude 重新查一次额度并告知是否可以继续此前中断的任务（不会擅自重跑用户任务）。
+插件自己记历史采样（`~/.claude/plugin-data/quota-sentinel/samples.json`），算出消耗速率，推算「按这速度多久会用完」，再跟窗口重置时刻比：
 
-`UserPromptSubmit` hook 作为补充：默认每 30 分钟最多复查一次，用于在会话中途额度进一步下降时更新定时。
+- 耗尽早于重置 → 会耗尽，登记一次性提醒任务
+- 耗尽晚于重置 → 不会耗尽，不登记
+
+举个例子：窗口 08:46→13:46 共 300 分钟，已用 16%，平均速率 0.053%/分钟 → 按这速率还要 258 分钟，但窗口 236 分钟后就重置 → **不会耗尽**，不登记任务。这种情况要等剩余掉到 20% 才会被旧逻辑发现，而它根本不会发生。
+
+速率有两个来源，优先用实测的：
+
+1. **实测速率**：同一窗口内跨度 ≥ 5 分钟的采样差值。额度按请求量扣、不连续消耗，跨度太短算出来是噪声，会把「不会耗尽」误判成「会耗尽」。
+2. **窗口平均速率**：样本不足时退回。`(100 - 剩余) / 窗口已过时长`，只有 MiniMax 给了 `window_start` 算得出来。
+
+剩余百分比 ≤ **20%** 或状态为「已耗尽」仍然会触发登记，作为兜底。
+
+登记动作：
+
+- 把一次性任务写进 `<项目根>/.claude/scheduled_tasks.json`，cron 指向窗口重置时刻
+- 登记成功时在会话里弹一条提醒（Claude Code hook 契约里的 `systemMessage`，官方语义是「Display a message to the user」）
+- 触发时向会话投喂一条提示，让 Claude 重新查一次额度并告知是否可以继续此前中断的任务（不会擅自重跑用户任务）
+
+三个 hook 的分工：
+
+| hook | 触发时机 | 做什么 |
+| --- | --- | --- |
+| `SessionStart` | 会话启动 | 判定并登记定时任务。**只有这里登记的任务会被调度**——见下面的限制 |
+| `UserPromptSubmit` | 每次发消息 | 复查（默认每 30 分钟最多一次），更新判定 |
+| `Stop` | 每轮回答结束 | 复查，额度跌下去时当场提示 |
+
+### Claude Code 的限制：会话中途耗尽无法自动提醒
+
+这是机制决定的，插件侧改不了：
+
+- 调度器**只在会话启动时任务文件非空才启动**（debug 日志：`[ScheduledTasks] scheduler start() — hasTasks=false` 对比 `hasTasks=true`）。会话运行中写进任务文件的任务，运行中的会话不接管——`createdBySessionId` 始终是 null，到点也不 fire。
+- `createdBySessionId` 必须等于**当前活跃会话**的 id。别的真实存在的会话 id 同样不被认领。
+
+所以「额度在会话中途耗尽 → 到点自动提醒」做不到。提前预测能最大程度避开，预测错了靠 `Stop` hook 的当场提示兜底。
 
 ## 四、支持的服务商
 
@@ -185,8 +215,8 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `QUOTA_SENTINEL_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」，触发登记 |
-| `QUOTA_SENTINEL_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 复查节流间隔（秒） |
+| `QUOTA_SENTINEL_THRESHOLD` | `20` | 5 小时桶剩余百分比 ≤ 该值即判定「快到期」。这是预测之外的兜底 |
+| `QUOTA_SENTINEL_RECHECK_INTERVAL` | `1800` | `UserPromptSubmit` 与 `Stop` 复查节流间隔（秒） |
 | `QUOTA_SENTINEL_REFRESH_INTERVAL` | `60` | 后台刷新循环间隔（秒）。与状态栏的 `refreshInterval` 对齐，间隔越短，各 session 读到同一份快照的机会越大 |
 | `QUOTA_SENTINEL_REFRESH_IDLE_TIMEOUT` | `7200` | 后台刷新进程空闲退出阈值（秒） |
 | `QUOTA_SENTINEL_SNAPSHOT_PATH` | `~/.claude/plugin-data/quota-sentinel/usage-snapshot.json` | 快照文件路径 |
@@ -197,11 +227,14 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check
 ## 六、实现要点
 
 - 一次性任务的 cron 写成 `分 时 日 月 *` 五段。Claude Code 的一次性任务命中判定要求月、日、时、分四项同时精确匹配，缺一不可。
-- cron 分钟取「恢复时刻向上取整到下一分钟」，并避开 30 的倍数（Claude Code 对整 30 分钟的一次性任务会引入最多 90 秒提前抖动）。
-- 任务字段严格落在 Claude Code 的白名单内，且**不写** `createdUnderSignIn`——写了这个字段，在真实组织登录态下任务会被判定为「其他登录态创建」而永不执行。
+- cron 分钟取「恢复时刻向上取整到下一分钟」，并避开 30 的倍数（Claude Code 对整 30 分钟的一次性任务会引入最多 90 秒提前抖动）。官方文档的说法更准确：只有 `:00` 和 `:30` 这两个整点/半点会提前，不是所有 30 的倍数。
+- 任务字段严格落在 Claude Code 的白名单内，且**不写** `createdUnderSignIn`——写了这个字段，在真实组织登录态下任务会被判定为「其他登录态创建」而永不执行。也不写 `createdByPid` / `createdByProcStart`：那是 Claude Code 认领任务时补的自己的凭据，写了会被覆盖。
 - 写入前检测 `<项目根>/.claude/scheduled_tasks.lock`，避免与 Claude Code 自身写盘竞争；写入采用临时文件 + `os.replace` 原子替换。
 - 同一会话重复触发保持幂等（不重复登记），旧任务会被替换而不是堆积。
-- 后台刷新进程用心跳文件判断空闲：超过 2 小时没有任何 hook 活动就自行退出，避免插件停用后进程残留。
+- 后台刷新进程用心跳文件判断空闲：超过 2 小时没有任何 hook 活动就自行退出，避免插件停用后进程残留。运行锁里记持锁进程的 pid，进程被强杀留下的残留锁会被识别并清掉——否则后台进程永远起不来。
+- 后台刷新进程只负责写快照和记采样，**不做任务判定**：运行中写入的任务不会被调度器接管，登记了也没用。
+- 采样序列只保留与当前窗口同一 `reset_at` 的样本。跨窗口的样本混进来算速率会错。
+- 定时任务的 prompt 用 `/quota-sentinel:quota` 命令而不是脚本绝对路径——脚本装在带版本号的缓存目录下，插件升级后旧路径就不存在了。
 
 ## 七、目录结构
 

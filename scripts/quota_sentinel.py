@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""quota-sentinel：读取当前大模型的 5 小时限额，估算恢复时刻并在 Claude Code 定时任务队列里登记一次性提醒。
+"""quota-sentinel：读取当前大模型的 5 小时限额，预测它会不会耗尽，并在 Claude Code 定时任务队列里登记一次性提醒。
 
-机制依据（claude.exe v2.1.337 逐字核实）：
-- 定时任务落盘在 <projectRoot>/.claude/scheduled_tasks.json；运行中的 Claude Code 用 chokidar 监听该文件，
-  写入后会自动重载，无需重启会话（无感）。
-  但监听器只在「会话启动时该文件里已有任务」的情况下才挂上——所以本插件的 SessionStart hook
-  必须在调度器启动之前写任务（本插件正是这样做的），中途新写的任务要等下一次会话才被接管。
+机制依据（2026-12-18 对 claude.exe v2.1.352 实测，不是文档推断）：
+- 定时任务落盘在 <projectRoot>/.claude/scheduled_tasks.json。
+- **调度器只在会话启动时该文件里已有任务时才启动**（debug 日志：
+  "[ScheduledTasks] scheduler start() — enabled=false, hasTasks=false" 对比 "hasTasks=true"）。
+  会话运行中写入的任务，运行中的会话不接管——createdByPid 一直是 null，到点也不 fire。
+- **createdBySessionId 必须等于当前活跃会话的 id**。对照实验：等于当前会话 → 认领；
+  不存在的 id → 不认领；另一个真实存在的会话 id → 也不认领。
+- **SessionStart hook 跑在调度器启动之前**（日志相邻两行相差 12 毫秒）。hook 写完任务文件，
+  调度器随后启动时读到 hasTasks=true，于是挂上监听器。
+  -> 所以只有 SessionStart 登记的任务会被投递。Stop 与 UserPromptSubmit 跑在会话运行中，
+     登记了也接不住，这两个 hook 只发 systemMessage 提示，登记留给下一次会话。
 - 一次性任务用 5 段 cron 表达，one-shot 命中判定要求「月/日/时/分」四项同时精确匹配，
-  因此统一写成 "分 时 日 月 *"，并避开分钟数为 30 的倍数（那会引入最多 90 秒提前触发）。
-- 任务字段白名单：id / cron / prompt / createdAt 必填；可选 lastFiredAt / recurring / permanent /
+  因此统一写成 "分 时 日 月 *"，并避开分钟数为 30 的倍数（官方文档：只有 :00 和 :30
+  这两个整点/半点会提前最多 90 秒，不是所有 30 的倍数）。
+- 任务字段白名单：id / cron / prompt / createdAt 必填；可选 lastFiredAt / recurring /
   createdBySessionId / createdByPid / createdByProcStart / createdInProject / createdUnderSignIn /
   plugin / maxAgeMs。绝不写 createdUnderSignIn——写了会被判为「其他登录态」而永不执行。
-- createdBySessionId 必须等于当前会话 session id（hook stdin 的 session_id），任务才会在本会话被认领执行。
-  缺这个字段时归属判定直接返回 false，任务永远不触发。Claude Code 认领后会补上 createdByPid
-  与 createdByProcStart（自己的进程号与启动时刻）。
+  也不写 createdByPid / createdByProcStart——那是 Claude Code 认领时补的自己的凭据。
 - plugin 字段必须满足「非空字符串、长度 ≤ 256、无控制字符」，否则整条任务被跳过。
 """
 
@@ -34,12 +39,19 @@ MARKER = "[quota-sentinel]"
 
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
-DEFAULT_RECHECK_INTERVAL = 1800  # UserPromptSubmit 复查节流间隔（秒）
+DEFAULT_RECHECK_INTERVAL = 1800  # hook 复查节流间隔（秒）
 DEFAULT_REFRESH_INTERVAL = 60  # 后台刷新循环间隔（秒）。与状态栏的 refreshInterval 对齐：
 # 间隔越短，各 session 读到同一份快照的机会越大（读到不同快照就会显示差几个百分点）
 DEFAULT_REFRESH_IDLE_TIMEOUT = 7200  # 后台刷新进程空闲退出阈值（秒）
 STALE_TASK_MS = 24 * 3600 * 1000  # 其它会话遗留任务的清理阈值（24 小时）
 HTTP_TIMEOUT = 8
+
+# 采样序列
+MAX_SAMPLES = 240  # 采样序列上限（条）。按 60 秒一条算，够覆盖 4 小时。
+MIN_RATE_SPAN_SECONDS = 300  # 算速率所需的最短采样跨度（秒）。
+# 额度按请求量扣，不连续消耗：20 秒间隔的两次采样可能都是 0 消耗，
+# 跨度太短算出来的速率是噪声，会把「不会耗尽」误判成「会耗尽」。
+SAMPLE_SPAN_MS = 3600 * 1000  # 采样序列只保留同一窗口内的（1 小时足够覆盖 5 小时窗口的判定）
 
 
 # --------------------------------------------------------------------------- 配置与状态
@@ -94,6 +106,136 @@ def write_state(state):
             json.dump(state, fh, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+# --------------------------------------------------------------------------- 采样序列与消耗速率
+
+
+def samples_path():
+    return os.path.join(plugin_data_dir(), "samples.json")
+
+
+def read_samples():
+    try:
+        with open(samples_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return []
+    samples = data.get("samples")
+    return samples if isinstance(samples, list) else []
+
+
+def record_sample(info, now):
+    """记一条采样，并丢掉不属于当前窗口的旧样本。
+
+    跨窗口的样本不能用来算速率——上个窗口的消耗跟这个窗口的额度没关系，
+    混进来算出来的速率是错的，会把判定带偏。
+    """
+    remaining = info.get("remaining_percent")
+    reset_at = info.get("reset_at")
+    if remaining is None:
+        return []
+    window_start = info.get("window_start")
+    samples = read_samples()
+    # window_start 是 epoch 毫秒，用 is not None 判断——0 虽不合法但不能被当成「没有」
+    if window_start is not None:
+        samples = [s for s in samples
+                   if isinstance(s, dict)
+                   and s.get("reset_at") == reset_at
+                   and s.get("window_start") == window_start]
+    else:
+        # 接口没给窗口起点（智谱、Kimi），只能靠 reset_at 对齐窗口。
+        samples = [s for s in samples
+                   if isinstance(s, dict) and s.get("reset_at") == reset_at]
+    samples.append({
+        "t": now,
+        "remaining": remaining,
+        "reset_at": reset_at,
+        "window_start": window_start,
+    })
+    samples.sort(key=lambda s: s.get("t") or 0)
+    if len(samples) > MAX_SAMPLES:
+        samples = samples[-MAX_SAMPLES:]
+    try:
+        with open(samples_path(), "w", encoding="utf-8") as fh:
+            json.dump({"samples": samples}, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return samples
+
+
+def consumption_rate(samples, now):
+    """算消耗速率（%/分钟），返回 (速率, 依据说明)。
+
+    依据优先级：
+    1. 同一窗口内跨度 ≥ MIN_RATE_SPAN_SECONDS 的采样差值——实测消耗速率，最准
+    2. 窗口平均速率——(100 - 剩余) / 窗口已过时长，只有 MiniMax 给了 window_start 算得出来
+    3. 算不出来 → (None, 说明)
+
+    返回 None 表示算不出速率（消耗为 0，或样本不足且没有窗口起点）。
+    """
+    usable = [s for s in samples
+              if isinstance(s, dict) and isinstance(s.get("t"), (int, float))]
+    if len(usable) >= 2:
+        first = usable[0]
+        last = usable[-1]
+        span = last["t"] - first["t"]
+        if span >= MIN_RATE_SPAN_SECONDS:
+            used = first.get("remaining", 0) - last.get("remaining", 0)
+            rate = used / (span / 60.0)
+            if rate > 0:
+                return rate, "实测速率（跨度 %.0f 分钟）" % (span / 60.0)
+            # 跨度够但消耗为 0：这段时间真的没消耗，不该当成「算不出」
+            return 0.0, "实测速率（跨度 %.0f 分钟，期间无消耗）" % (span / 60.0)
+
+    # 退到窗口平均速率
+    window_start = usable[-1].get("window_start") if usable else None
+    reset_at = usable[-1].get("reset_at") if usable else None
+    remaining = usable[-1].get("remaining") if usable else None
+    # window_start 是 epoch 毫秒，用 is not None 判断——0 虽不合法但不能被当成「没有」
+    if window_start is not None and reset_at is not None and remaining is not None:
+        elapsed = (now - window_start / 1000.0) / 60.0
+        if elapsed > 0:
+            rate = (100.0 - remaining) / elapsed
+            if rate > 0:
+                return rate, "窗口平均速率（窗口已过 %.0f 分钟）" % elapsed
+            return 0.0, "窗口平均速率（窗口已过 %.0f 分钟，期间无消耗）" % elapsed
+    return None, "样本不足，无法计算速率"
+
+
+def predict_exhaustion(samples, info, now):
+    """预测「这个窗口重置前会不会耗尽」。
+
+    返回 (will_exhaust, 说明文字)。判断依据是消耗速率推算出的耗尽时刻，
+    与窗口重置时刻比较：耗尽早于重置才会真的用光额度。
+
+    这比「剩余百分比掉到阈值才反应」早——额度快用完时就能提前登记提醒，
+    而不是等到只剩 20% 才反应过来。
+    """
+    reset_at = info.get("reset_at")
+    remaining = info.get("remaining_percent")
+    if remaining is None:
+        return False, "接口未返回剩余额度"
+    if remaining <= 0:
+        return True, "额度已耗尽"
+    if not reset_at:
+        # 没有窗口重置时刻就没法比较「耗尽 vs 重置」，预测不了
+        return False, "接口未给出窗口重置时刻，无法预测"
+
+    rate, basis = consumption_rate(samples, now)
+    if rate is None:
+        # 算不出速率时无法预测，退回「不预测」，由剩余百分比阈值兜底。
+        return False, "无法计算消耗速率（%s）" % basis
+    if rate <= 0:
+        return False, "不会耗尽（%s）" % basis
+
+    minutes_left = remaining / rate
+    minutes_to_reset = (reset_at / 1000.0 - now) / 60.0
+    if minutes_left <= minutes_to_reset:
+        return True, ("按 %s 推算 %.0f 分钟后耗尽，早于窗口重置（还有 %.0f 分钟）"
+                      % (basis, minutes_left, minutes_to_reset))
+    return False, ("不会耗尽（%s）：按此速率还需 %.0f 分钟，窗口 %.0f 分钟后重置"
+                   % (basis, minutes_left, minutes_to_reset))
 
 
 # --------------------------------------------------------------------------- provider 识别（移植自 CC Switch 的 detect_provider）
@@ -547,10 +689,15 @@ def _prune_session_tasks(state, project_root):
 
 
 def withdraw_task(project_root, session_id, task_id):
-    """撤销本会话登记的提醒任务，返回是否真的删掉了。
+    """撤销本插件登记的提醒任务，返回是否真的删掉了。
 
-    只删自己登记的：id 要匹配，且 createdBySessionId 等于本会话。
-    没有 owner 的任务不删——那是别处登记的，动了是越权。
+    只删本插件的：plugin 字段必须是 PLUGIN_NAME。
+
+    owner 不按 session id 严查：额度恢复往往是在**下一个**会话里被发现的，
+    而新会话的 id 不同——按 id 严查就撤不掉上一会话登记的任务，那个任务到点
+    还会触发，提醒用户「额度可以恢复了」，而额度早就好了。
+    改用 createdInProject 限定范围：只撤当前项目下本插件登记的任务。
+    任务 id 对不上就不动（别误删别的任务）。
     """
     path = tasks_file(project_root)
     for _ in range(5):
@@ -563,7 +710,7 @@ def withdraw_task(project_root, session_id, task_id):
         for task in tasks:
             if (isinstance(task, dict) and task.get("id") == task_id
                     and task.get("plugin") == PLUGIN_NAME
-                    and task.get("createdBySessionId") == session_id):
+                    and _same_project(task.get("createdInProject"), project_root)):
                 removed = True
                 continue
             keep.append(task)
@@ -576,6 +723,21 @@ def withdraw_task(project_root, session_id, task_id):
             continue
         return True
     return False
+
+
+def _same_project(created_in, project_root):
+    """任务记录的创建项目是否就是当前项目。
+
+    Claude Code 判定 createdInProject 用的是路径字符串归一化比较
+    （统一分隔符 + 大小写），这里照同样的口径来。
+    """
+    if not created_in:
+        return False
+    return _norm_path(created_in) == _norm_path(project_root)
+
+
+def _norm_path(path):
+    return str(path).replace("\\", "/").rstrip("/").lower()
 
 
 # --------------------------------------------------------------------------- 主流程
@@ -693,6 +855,25 @@ def idle_seconds():
         return 0.0
 
 
+def _lock_holder_alive(run_lock):
+    """运行锁里记录的进程是否还活着。
+
+    锁文件里存的是持锁进程自己的 pid。进程被强杀（SIGKILL）时信号处理跑不到，
+    锁和 pid 文件都会留下——只看「锁在不在」会把这种残留当成「有进程在跑」，
+    于是后台刷新进程永远起不来。
+    """
+    try:
+        with open(run_lock, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except Exception:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def refresh_loop():
     """后台守护循环：定期刷新快照，供 claude-hud 的 externalUsagePath 读取。
 
@@ -706,15 +887,28 @@ def refresh_loop():
     # 独占一个运行锁：多个 session 同时启动时，可能有多个刷新进程被拉起来。
     # O_EXCL 保证只有一个能拿到锁，其余立刻退出——否则几个进程一起打配额接口，
     # 白白多花配额还抢同一个快照文件。
+    #
+    # 进程被强杀（SIGKILL）时信号处理跑不到，锁文件会留下，之后再也起不来。
+    # 所以拿不到锁时先看锁里的 pid 还活着没有：死了就清掉锁再来一次。
     run_lock = refresher_pid_path() + ".run"
-    try:
-        lock_fd = os.open(run_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(lock_fd)
-    except FileExistsError:
-        sys.stderr.write("%s 已有刷新进程在跑，本进程退出\n" % MARKER)
-        return 0
-    except Exception:
-        pass
+    for attempt in range(2):
+        try:
+            lock_fd = os.open(run_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            # 把自己的 pid 写进锁文件：下次遇到残留锁时才能判断持锁进程死活。
+            os.write(lock_fd, str(os.getpid()).encode("utf-8"))
+            os.close(lock_fd)
+            break
+        except FileExistsError:
+            if attempt == 0 and _lock_holder_alive(run_lock):
+                sys.stderr.write("%s 已有刷新进程在跑，本进程退出\n" % MARKER)
+                return 0
+            # 锁里的进程已经死了（上次被强杀留下的残留），清掉再来一次
+            try:
+                os.remove(run_lock)
+            except Exception:
+                pass
+        except Exception:
+            break
     # 自己登记 pid：手动起这个进程时也要能被下次 hook 认出来，
     # 否则 hook 看到旧 pid 已死会再拉一个，变成两个刷新进程。
     try:
@@ -756,9 +950,13 @@ def refresh_loop():
                 sys.stderr.write("%s 刷新失败：%s\n" % (MARKER, error))
             else:
                 write_snapshot(info)
+                now = time.time()
+                # 后台进程是最稳定的采样源：每 refresh_interval 秒一条，
+                # 速率预测靠这些样本算历史消耗。
+                record_sample(info, now)
                 state = read_state()
                 state.update({
-                    "last_check_at": time.time(),
+                    "last_check_at": now,
                     "last_provider": provider,
                     "last_remaining_percent": info["remaining_percent"],
                     "last_reset_at": info.get("reset_at"),
@@ -925,13 +1123,18 @@ def print_registered_tasks():
 
 
 def build_prompt(info, remaining, reset_text):
-    script = os.path.abspath(__file__)
+    """定时任务触发时交给 Claude 的提示。
+
+    这里不能写死脚本的绝对路径：插件装在 ~/.claude/plugins/cache/<市场>/<插件>/<版本>/
+    scripts/ 下，版本号一变（0.4.0 → 0.5.0）旧路径就不存在了，而这条任务是之前登记的。
+    所以改用插件命令——命令由 Claude Code 解析，指向当前装着的版本。
+    """
     return (
         "%s %s 的 5 小时限额预计已于 %s 恢复（登记时剩余额度 %.1f%%）。"
-        "请运行 `python3 \"%s\" --check` 重新查询当前额度："
+        "请用 `/quota-sentinel:quota` 命令重新查询当前额度："
         "若 5 小时桶已恢复（剩余百分比高于阈值且状态正常），提示用户可以继续此前因限额中断的任务；"
         "若仍处于耗尽状态，说明当前剩余百分比与下一次恢复时间，不要擅自重跑用户的任务。"
-        % (MARKER, info["label"], reset_text, remaining, script)
+        % (MARKER, info["label"], reset_text, remaining)
     )
 
 
@@ -983,6 +1186,14 @@ def start_refresher():
     if refresher_running():
         return None
     script = os.path.abspath(__file__)
+    # 子进程用 O_EXCL 抢 .run 锁。上次进程被强杀时这个锁会残留，
+    # 子进程就永远抢不到——这里先看锁里的 pid 死没死，死了就清掉。
+    run_lock = refresher_pid_path() + ".run"
+    if os.path.exists(run_lock) and not _lock_holder_alive(run_lock):
+        try:
+            os.remove(run_lock)
+        except Exception:
+            pass
     # 抢锁：O_EXCL 保证只有一个进程能创建成功。
     lock_path = refresher_pid_path() + ".lock"
     try:
@@ -1035,6 +1246,8 @@ def main():
         event = "SessionStart"
     elif "--prompt-submit" in sys.argv:
         event = "UserPromptSubmit"
+    elif "--stop" in sys.argv:
+        event = "Stop"
 
     try:
         raw = sys.stdin.read()
@@ -1047,7 +1260,7 @@ def main():
 
     if event is None:
         event = payload.get("hook_event_name") or "SessionStart"
-    if event not in ("SessionStart", "UserPromptSubmit"):
+    if event not in ("SessionStart", "UserPromptSubmit", "Stop"):
         return 0
 
     session_id = payload.get("session_id") or ""
@@ -1064,9 +1277,11 @@ def main():
     interval = float(os.environ.get("QUOTA_SENTINEL_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
     threshold = float(os.environ.get("QUOTA_SENTINEL_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
 
-    # UserPromptSubmit 做节流，避免每次提问都打一次配额接口。
-    if event == "UserPromptSubmit":
-        last = float(state.get("last_check_at") or 0)
+    # UserPromptSubmit 与 Stop 做节流，避免每次提问/每轮回答都打一次配额接口。
+    # 节流读的是 hook 自己的键：后台刷新进程每 60 秒就写一次 last_check_at，
+    # 若复用它，差值永远小于间隔，节流恒成立，这条路径就等于没跑。
+    if event in ("UserPromptSubmit", "Stop"):
+        last = float(state.get("last_hook_check_at") or 0)
         if now - last < interval:
             return 0
 
@@ -1083,6 +1298,7 @@ def main():
     remaining = info["remaining_percent"]
     state.update({
         "last_check_at": now,
+        "last_hook_check_at": now,
         "last_provider": provider,
         "last_remaining_percent": remaining,
         "last_reset_at": reset_at,
@@ -1093,16 +1309,24 @@ def main():
     })
     write_state(state)
     write_snapshot(info)
+    samples = record_sample(info, now)
 
-    near_limit = remaining <= threshold or info.get("exhausted")
+    # 判定：优先用预测（「这个窗口重置前会不会耗尽」），剩余百分比阈值兜底。
+    will_exhaust, reason = predict_exhaustion(samples, info, now)
+    near_limit = will_exhaust or remaining <= threshold or info.get("exhausted")
+
     if not near_limit:
-        # 额度已恢复：撤销本会话登记的提醒任务，并清掉 state 里的记录。
+        # 额度不会耗尽（或已恢复）：撤销本会话登记的提醒任务，并清掉 state 里的记录。
         # 不撤销的话，那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
         mine = _session_task(state, project_root, session_id)
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
             _forget_session_task(state, project_root, session_id)
             write_state(state)
+            if event == "Stop":
+                message = "%s %s。%s" % (MARKER, describe_quota(info), reason)
+                sys.stderr.write(message + "\n")
+                emit_hook_message(message)
         return 0
 
     if not reset_at:
@@ -1119,13 +1343,57 @@ def main():
         return 0
 
     prompt = build_prompt(info, remaining, format_reset(info))
+    mine = _session_task(state, project_root, session_id)
+
+    if event == "Stop":
+        # Stop 跑在会话运行中，此时写进任务文件的任务接不住：Claude Code 的调度器
+        # 只在会话启动时任务文件非空才挂上，运行中写入的任务不会被接管
+        # （实测 createdByPid 一直是 null，到点也不 fire）。
+        # 所以这里只提示，登记留到下一次会话开始——那时调度器会读到这个任务。
+        if mine:
+            # 本会话已经登记过任务了（SessionStart 时登记的），那条会被调度器接管，
+            # 不用重复提示。只在恢复时刻变了时才需要动它。
+            if mine.get("cron") == cron:
+                return 0
+        message = (
+            "%s 5 小时限额接近耗尽：%s（%s）。%s"
+            % (MARKER, describe_quota(info), reason,
+               ("已登记定时任务 %s，将于 %s 提醒你确认额度是否恢复。"
+                % (mine.get("id"), target.strftime("%Y-%m-%d %H:%M:%S"))
+                if mine else
+                "本会话已在运行中，此时登记的定时任务不会被调度器接管，"
+                "提醒将在你下次开始会话时登记。"))
+        )
+        sys.stderr.write(message + "\n")
+        emit_hook_message(message)
+        return 0
+
+    if event == "UserPromptSubmit":
+        # 同样跑在会话运行中，新写的任务接不住。但本会话若已登记过任务，
+        # 而窗口重置时刻变了（服务商调整了窗口），那条已有任务的 cron 要跟着改——
+        # 改的是已存在的任务文件内容，不是新增，调度器仍会认领。
+        if not mine:
+            message = (
+                "%s 5 小时限额接近耗尽：%s（%s）。"
+                "本会话已在运行中，此时登记的定时任务不会被调度器接管，"
+                "提醒将在你下次开始会话时登记。"
+                % (MARKER, describe_quota(info), reason)
+            )
+            sys.stderr.write(message + "\n")
+            emit_hook_message(message)
+            return 0
+        if mine.get("cron") == cron:
+            return 0
+        # cron 变了：替换掉已有那条
+        withdraw_task(project_root, session_id, mine.get("id"))
+
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
     if action == "created":
         _remember_session_task(state, project_root, session_id, task_id, cron)
         write_state(state)
         message = (
-            "%s 5 小时限额接近耗尽：%s。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
-            % (MARKER, describe_quota(info), task_id, target.strftime("%Y-%m-%d %H:%M:%S"))
+            "%s 5 小时限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
+            % (MARKER, describe_quota(info), reason, task_id, target.strftime("%Y-%m-%d %H:%M:%S"))
         )
         sys.stderr.write(message + "\n")
         emit_hook_message(message)
