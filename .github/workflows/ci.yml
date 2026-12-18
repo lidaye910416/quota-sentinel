@@ -19,6 +19,9 @@ jobs:
       - name: 语法检查
         run: python3 -m py_compile scripts/quota_sentinel.py
 
+      - name: 速率计算与耗尽预测自检
+        run: python3 scripts/test_quota_sentinel.py
+
       - name: 插件清单校验
         run: |
           # marketplace.json 与 plugin.json 是 JSON，用标准库解析即可；
