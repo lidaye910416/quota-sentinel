@@ -243,10 +243,24 @@ quota-sentinel/
 ├── .claude-plugin/
 │   ├── marketplace.json         # 市场清单
 │   └── plugin.json              # 插件清单
-├── hooks/hooks.json             # SessionStart + UserPromptSubmit
+├── hooks/hooks.json             # SessionStart + UserPromptSubmit + Stop
 ├── commands/quota.md            # /quota-sentinel:quota 命令
 ├── scripts/quota_sentinel.py    # 插件核心
+├── scripts/test_quota_sentinel.py # 速率计算与耗尽预测的自检
 ├── scripts/statusline.sh        # 独立状态栏脚本
 ├── README.md
 └── CHANGELOG.md
 ```
+
+运行时数据在 `~/.claude/plugin-data/quota-sentinel/`：
+
+```
+├── quota-state.json    # 最后一次查询结果（后台刷新进程与 hook 都写）
+├── hook-state.json     # hook 侧：节流键与已登记的任务记录
+├── samples.json        # 历史采样序列，算消耗速率用
+├── usage-snapshot.json # 给 claude-hud 读的快照
+├── refresher.pid       # 后台刷新进程的 pid
+└── heartbeat           # hook 活动的时间戳，后台进程靠它判断空闲
+```
+
+配额状态与 hook 状态分成两个文件：两边原来共用一个文件整体覆盖写，后台进程会用旧副本把 hook 刚写的节流键和任务记录抹掉。

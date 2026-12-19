@@ -89,7 +89,18 @@ def plugin_data_dir():
 
 
 def state_path():
-    return os.path.join(plugin_data_dir(), "state.json")
+    """后台刷新进程写的配额状态。
+
+    与 hook 侧的状态分开存：两边原来共用一个文件整体覆盖写，后台进程会用
+    旧副本把 hook 刚写的字段（节流键、任务记录）抹掉。分成两个文件就没有
+    这个竞争了。
+    """
+    return os.path.join(plugin_data_dir(), "quota-state.json")
+
+
+def hook_state_path():
+    """hook 侧的状态：节流键与已登记的任务记录。"""
+    return os.path.join(plugin_data_dir(), "hook-state.json")
 
 
 def read_state():
@@ -103,6 +114,22 @@ def read_state():
 def write_state(state):
     try:
         with open(state_path(), "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def read_hook_state():
+    try:
+        with open(hook_state_path(), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def write_hook_state(state):
+    try:
+        with open(hook_state_path(), "w", encoding="utf-8") as fh:
             json.dump(state, fh, ensure_ascii=False, indent=2)
     except Exception:
         pass
@@ -634,7 +661,7 @@ def upsert_task(project_root, session_id, cron, prompt):
 def _session_tasks(state, project_root):
     """state 里某个项目下按会话记录的任务表。
 
-    两层分组是必要的：state.json 是全局单份，多项目共用。
+    两层分组是必要的：hook-state.json 是全局单份，多项目共用。
     只按会话分组的话，一个项目的清理会误删另一个项目的记录。
     """
     tasks = state.get("tasks")
@@ -1271,17 +1298,18 @@ def main():
     start_refresher()
 
     state = read_state()
+    hook_state = read_hook_state()
     now = time.time()
-    if _prune_session_tasks(state, project_root):
-        write_state(state)
+    if _prune_session_tasks(hook_state, project_root):
+        write_hook_state(hook_state)
     interval = float(os.environ.get("QUOTA_SENTINEL_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
     threshold = float(os.environ.get("QUOTA_SENTINEL_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
 
     # UserPromptSubmit 与 Stop 做节流，避免每次提问/每轮回答都打一次配额接口。
-    # 节流读的是 hook 自己的键：后台刷新进程每 60 秒就写一次 last_check_at，
-    # 若复用它，差值永远小于间隔，节流恒成立，这条路径就等于没跑。
+    # 节流键存在 hook 自己的状态文件里——后台刷新进程写的是另一份文件，
+    # 共用一个文件时后台会用旧副本把这里刚写的节流键抹掉。
     if event in ("UserPromptSubmit", "Stop"):
-        last = float(state.get("last_hook_check_at") or 0)
+        last = float(hook_state.get("last_hook_check_at") or 0)
         if now - last < interval:
             return 0
 
@@ -1291,6 +1319,8 @@ def main():
         state["last_check_at"] = now
         state["last_error"] = error
         write_state(state)
+        hook_state["last_hook_check_at"] = now
+        write_hook_state(hook_state)
         sys.stderr.write("[quota-sentinel] %s\n" % error)
         return 0
 
@@ -1298,7 +1328,6 @@ def main():
     remaining = info["remaining_percent"]
     state.update({
         "last_check_at": now,
-        "last_hook_check_at": now,
         "last_provider": provider,
         "last_remaining_percent": remaining,
         "last_reset_at": reset_at,
@@ -1308,6 +1337,8 @@ def main():
         "last_error": None,
     })
     write_state(state)
+    hook_state["last_hook_check_at"] = now
+    write_hook_state(hook_state)
     write_snapshot(info)
     samples = record_sample(info, now)
 
@@ -1316,13 +1347,13 @@ def main():
     near_limit = will_exhaust or remaining <= threshold or info.get("exhausted")
 
     if not near_limit:
-        # 额度不会耗尽（或已恢复）：撤销本会话登记的提醒任务，并清掉 state 里的记录。
+        # 额度不会耗尽（或已恢复）：撤销本会话登记的提醒任务，并清掉记录。
         # 不撤销的话，那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
-        mine = _session_task(state, project_root, session_id)
+        mine = _session_task(hook_state, project_root, session_id)
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
-            _forget_session_task(state, project_root, session_id)
-            write_state(state)
+            _forget_session_task(hook_state, project_root, session_id)
+            write_hook_state(hook_state)
             if event == "Stop":
                 message = "%s %s。%s" % (MARKER, describe_quota(info), reason)
                 sys.stderr.write(message + "\n")
@@ -1343,7 +1374,7 @@ def main():
         return 0
 
     prompt = build_prompt(info, remaining, format_reset(info))
-    mine = _session_task(state, project_root, session_id)
+    mine = _session_task(hook_state, project_root, session_id)
 
     if event == "Stop":
         # Stop 跑在会话运行中，此时写进任务文件的任务接不住：Claude Code 的调度器
@@ -1389,8 +1420,8 @@ def main():
 
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
     if action == "created":
-        _remember_session_task(state, project_root, session_id, task_id, cron)
-        write_state(state)
+        _remember_session_task(hook_state, project_root, session_id, task_id, cron)
+        write_hook_state(hook_state)
         message = (
             "%s 5 小时限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
             % (MARKER, describe_quota(info), reason, task_id, target.strftime("%Y-%m-%d %H:%M:%S"))
