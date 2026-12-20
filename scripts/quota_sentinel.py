@@ -13,9 +13,24 @@
   由下一场会话接管（改 createdBySessionId、去掉上游认领时写的租约键）。
   **只接管登记它的会话确实已经结束的那条**——判断依据是上游认领时写的租约进程号还在不在：
   进程还在说明那个会话活着，它自己的调度器会认领并投递，不抢；进程没了才接过来。
-  没有租约进程号（还没被认领）时判不出来，按活着处理、不碰；那种任务到期时会被撤掉并告知用户。
+  没有租约进程号时（还没被认领，或者租约键被抹掉了）先查那个会话自己记下的主进程还在不在：
+  还在就不抢——把活人当死人的误判会让两边对同一条任务各执一词，谁也发不出去。
+  cron 变了就地改那条任务的 cron，不换任务：换 id 的新任务是会话运行中写进去的，
+  调度器不认领，永远投递不了。
 - 「createdByPid 一直是 null」是复核里的观察，不是定论（null 也可能只是还没被认领），
   复核一第 3 问未验证——代码里按「未验证的观察」标注，别当结论用。
+- **子代理不触发 SessionStart / UserPromptSubmit / Stop**，只有 SubagentStop 会触发，
+  而本插件没订阅它。所以 workflow 跑起来之后插件「听不见动静」：心跳会停，
+  节流与判定都靠 hook 事件驱动。这决定了下面两条设计：
+  - 后台刷新进程判断「还有会话在用」不能只看心跳，要看各会话状态文件里记的
+    Claude Code 主进程号；只看心跳的话 workflow 跑过两小时它就误退出，
+    状态栏的数字和消耗速率的采样一起断掉。
+  - hook 侧的状态按会话分开存（sessions/<项目哈希>/<会话 id>.json），
+    节流键按「事件 + 会话」计：全机共用一份的话，任意一场会话启动会让别的项目
+    也闭嘴半小时。
+- **一次性 claude -p 批处理不会排期**：调试日志里只有 scheduler start → acquired
+  scheduler lock → released scheduler lock，没有 scheduled 那一行。交互式会话和
+  长会话（--input-format stream-json，stdin 不关）才会排期并投递。
 - **一次性任务过期后不补跑**（官方文档）：到点的时刻没有活着的会话，提醒就永远发不出来。
   判定过期一律按 cron 的到期时刻算，不按任务年龄算。
 - 一次性任务用 5 段 cron 表达，one-shot 命中判定要求「月/日/时/分」四项同时精确匹配，
@@ -28,6 +43,7 @@
 - plugin 字段必须满足「非空字符串、长度 ≤ 256、无控制字符」，否则整条任务被跳过。
 """
 
+import hashlib
 import json
 import os
 import re
@@ -46,6 +62,11 @@ MARKER = "[quota-sentinel]"
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
 DEFAULT_RECHECK_INTERVAL = 1800  # hook 复查节流间隔（秒）
+ERROR_RETRY_INTERVAL = 60  # 配额接口失败后的重试间隔（秒）。一次接口抖动不该换来半小时静默。
+SESSION_STATE_MAX_AGE_DAYS = 7  # 会话状态文件保留多久（天）
+LOCK_WAIT_SECONDS = 10.0  # 等 Claude Code 放任务文件的锁，最多等多久（秒）
+LOCK_STALE_SECONDS = 30.0  # 上游的锁多久没更新就当残留（秒）
+DECISION_LOG_MAX_BYTES = 2 * 1024 * 1024  # 判定日志超过这个大小就转存（字节）
 DEFAULT_REFRESH_INTERVAL = 60  # 后台刷新循环间隔（秒）。与状态栏的 refreshInterval 对齐：
 # 间隔越短，各 session 读到同一份快照的机会越大（读到不同快照就会显示差几个百分点）
 DEFAULT_REFRESH_IDLE_TIMEOUT = 7200  # 后台刷新进程空闲退出阈值（秒）
@@ -62,6 +83,14 @@ MIN_RATE_SPAN_SECONDS = 300  # 算速率所需的最短采样跨度（秒）。
 # 额度按请求量扣，不连续消耗：20 秒间隔的两次采样可能都是 0 消耗，
 # 跨度太短算出来的速率是噪声，会把「不会耗尽」误判成「会耗尽」。
 SAMPLE_SPAN_MS = 3600 * 1000  # 采样序列只保留同一窗口内的（1 小时足够覆盖 5 小时窗口的判定）
+RECENT_RATE_SPAN_SECONDS = 300  # 算「近期速率」的窗口（秒）。
+# 速率只取全程平均会把长跑的消耗摊平：workflow 跑两小时、最后十分钟烧掉四成额度，
+# 全程平均算出来是「不会耗尽」，实际一刻钟就见底。只看最近这一段才看得出突发消耗。
+# 窗口再长就又摊平了：实测十分钟窗口里前几分钟不消耗、后面几分钟猛烧，算出来的
+# 还是平均值，比真值差一倍。
+RECENT_MIN_SPAN_SECONDS = 180  # 近期速率最少要跨多久（秒）。
+# 比全程实测要求的 5 分钟松一点：窗口只有 5 分钟，采样又是 60 秒一条，
+# 窗口里的样本通常只跨得到 4 分钟左右，卡在 5 分钟上会让这一路常年用不上。
 
 
 # --------------------------------------------------------------------------- 配置与状态
@@ -89,8 +118,11 @@ def plugin_data_dir():
     - 快照要靠配置里的字面路径被 claude-hud 读到，那个路径不带市场名；
     - 手动跑 --check / statusline 时环境里没有 CLAUDE_PLUGIN_DATA，
       跟着它走会写到另一个目录，读不到 hook 写的状态。
+
+    QUOTA_SENTINEL_DATA_DIR 只给自检用：测试不能在用户真实的数据目录里写东西。
     """
-    base = os.path.join(os.path.expanduser("~"), ".claude", "plugin-data", "quota-sentinel")
+    base = os.environ.get("QUOTA_SENTINEL_DATA_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude", "plugin-data", "quota-sentinel")
     try:
         os.makedirs(base, exist_ok=True)
     except Exception:
@@ -106,11 +138,6 @@ def state_path():
     这个竞争了。
     """
     return os.path.join(plugin_data_dir(), "quota-state.json")
-
-
-def hook_state_path():
-    """hook 侧的状态：节流键与已登记的任务记录。"""
-    return os.path.join(plugin_data_dir(), "hook-state.json")
 
 
 def read_state():
@@ -129,20 +156,285 @@ def write_state(state):
         pass
 
 
-def read_hook_state():
+# --------------------------------------------------------------------------- 每会话一份的状态
+
+
+def session_state_dir(project_root):
+    """某个项目下各会话的状态目录。
+
+    以前所有会话共用 hook-state.json 一个文件，任意两个会话同时写就会互相抹掉记录：
+    一个会话登记的任务 id 被另一个会话整份覆盖，额度恢复时就撤不掉了。
+    分成每会话一份之后，并发会话各写各的。
+    """
+    digest = hashlib.sha1((project_root or "").encode("utf-8")).hexdigest()[:12]
+    return os.path.join(plugin_data_dir(), "sessions", digest)
+
+
+def session_state_path(project_root, session_id):
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "") or "unknown"
+    return os.path.join(session_state_dir(project_root), name + ".json")
+
+
+def read_session_state(project_root, session_id):
+    """本会话的状态：节流时间、登记过的任务、Claude Code 主进程号。"""
     try:
-        with open(hook_state_path(), "r", encoding="utf-8") as fh:
-            return json.load(fh)
+        with open(session_state_path(project_root, session_id), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def write_hook_state(state):
+def write_session_state(project_root, session_id, state):
+    state = dict(state or {})
+    state["updated_at"] = time.time()
     try:
-        with open(hook_state_path(), "w", encoding="utf-8") as fh:
+        path = session_state_path(project_root, session_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
             json.dump(state, fh, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def _proc_start_of(pid):
+    """进程的启动时刻（UTC，形如 "Sat Dec 19 13:12:28 2026"），读不到返回 None。"""
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True, text=True,
+            env={**os.environ, "TZ": "UTC"},
+        )
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def _pid_alive(pid, started=None):
+    """进程还在不在。给了启动时刻就一起比——进程号被系统回收复用时要认出来。"""
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # 在，只是没权限看
+    except OSError:
+        return True
+    if started:
+        current = _proc_start_of(pid)
+        if current is None:
+            return True  # 读不到启动时刻，按活着处理
+        return current == started
+    return True
+
+
+def session_alive(project_root, session_id):
+    """这个会话还在不在：看它自己记下的 Claude Code 主进程号。
+
+    hook 是 Claude Code 直接拉起来的（不套 shell），所以 hook 的父进程就是
+    Claude Code 主进程；记下它的进程号和启动时刻，就能判断会话是死是活。
+    """
+    if not session_id:
+        return False
+    state = read_session_state(project_root, session_id)
+    return _pid_alive(state.get("pid"), state.get("started"))
+
+
+def live_session_pids():
+    """所有还活着的会话进程号。
+
+    workflow 跑很久的时候没有任何 hook 事件，心跳会停；后台刷新进程靠这个判断
+    「还有会话在用这个插件」，不至于两小时后自己退出、把状态栏的数字和采样一起丢掉。
+    """
+    out = []
+    base = os.path.join(plugin_data_dir(), "sessions")
+    for root, _dirs, files in os.walk(base):
+        for name in files:
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(root, name), "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            pid = data.get("pid")
+            if _pid_alive(pid, data.get("started")):
+                out.append(pid)
+    return out
+
+
+def prune_session_states(max_age_days=SESSION_STATE_MAX_AGE_DAYS):
+    """删掉太久以前的会话状态文件。
+
+    每个会话一份文件，会攒下不少；后台刷新进程每分钟要遍历一遍找活着的会话，
+    攒太多既费事又没必要——一周前的会话肯定已经结束了。
+    """
+    cutoff = time.time() - max_age_days * 86400
+    base = os.path.join(plugin_data_dir(), "sessions")
+    for root, _dirs, files in os.walk(base):
+        for name in files:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- 判定日志
+
+
+def decision_log_path():
+    """判定日志的位置：每行一条 JSON，只追加。
+
+    记的是「每一次 hook 判定发生了什么」：额度多少、速率怎么算的、预测结果、
+    最后登记还是没登记。事后查「这个会话为什么没登记提醒」全靠它。
+    """
+    return os.path.join(plugin_data_dir(), "decisions.jsonl")
+
+
+def append_decision(record):
+    """往判定日志追加一条记录。
+
+    只追加，不改写。文件超过上限就转存成 .1，只留最近两段。
+    多个 hook 进程同时写也不会串行：一行一条 JSON，一次 write 写完。
+    """
+    path = decision_log_path()
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > DECISION_LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def read_decisions(path=None):
+    """读判定日志，最新的在后。日志不存在就返回空列表。"""
+    path = path or decision_log_path()
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, dict):
+                    out.append(row)
+    except Exception:
+        return []
+    return out
+
+
+def _fmt_decision(row):
+    """把一条判定记录压成一行，方便 grep 和肉眼看。"""
+    quota = row.get("quota") or {}
+    rate = row.get("rate") or {}
+    task = row.get("task") or {}
+    bits = [
+        row.get("time") or "",
+        row.get("event") or "",
+        "sess=%s" % (row.get("session") or "-")[:8],
+    ]
+    if quota:
+        bits.append("5h=%s%%" % quota.get("five_hour_remaining"))
+        if quota.get("weekly_remaining") is not None:
+            bits.append("周=%s%%" % quota.get("weekly_remaining"))
+    if rate:
+        value = rate.get("value")
+        bits.append("速率=%s" % ("-" if value is None else "%.2f%%/分" % value))
+        if rate.get("basis"):
+            bits.append("依据=%s" % rate.get("basis"))
+    if row.get("prediction") is not None:
+        bits.append("判定=%s" % ("会耗尽" if row.get("prediction") else "不会耗尽"))
+    bits.append("动作=%s" % (row.get("action") or "-"))
+    if task.get("id"):
+        bits.append("task=%s" % task.get("id"))
+    if task.get("cron"):
+        bits.append("cron=%s" % task.get("cron"))
+    if task.get("owner"):
+        bits.append("归属=%s" % str(task.get("owner"))[:8])
+    if task.get("window"):
+        bits.append("窗口=%s" % task.get("window"))
+    if row.get("project"):
+        bits.append("项目=%s" % row.get("project"))
+    note = row.get("note") or row.get("reason")
+    if note:
+        bits.append("说明=%s" % note)
+    return "  ".join(bits)
+
+
+def decisions_command(argv):
+    """把判定日志打出来。
+
+    查「这次为什么没登记提醒」「哪个会话登记过又撤了」用这个：
+      --decisions                    最近 20 条
+      --decisions --limit 50        最近 50 条
+      --decisions --session <id>    只看某个会话
+      --decisions --project <片段>  只看某个项目
+      --decisions --minutes 120     只看最近两小时
+      --decisions --json            原样输出 JSON（方便再加工）
+    """
+    limit = 20
+    session = None
+    project = None
+    minutes = None
+    as_json = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--limit" and i + 1 < len(argv):
+            i += 1
+            limit = int(argv[i])
+        elif arg == "--session" and i + 1 < len(argv):
+            i += 1
+            session = argv[i]
+        elif arg == "--project" and i + 1 < len(argv):
+            i += 1
+            project = argv[i]
+        elif arg == "--minutes" and i + 1 < len(argv):
+            i += 1
+            minutes = float(argv[i])
+        elif arg == "--json":
+            as_json = True
+        i += 1
+
+    rows = read_decisions()
+    if minutes:
+        cutoff = time.time() - minutes * 60
+        rows = [r for r in rows if float(r.get("ts") or 0) >= cutoff]
+    if session:
+        rows = [r for r in rows if (r.get("session") or "").startswith(session)]
+    if project:
+        rows = [r for r in rows if project in (r.get("project") or "")]
+    rows = rows[-limit:] if limit > 0 else rows
+
+    if as_json:
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("没有匹配的判定记录（日志在 %s）" % decision_log_path())
+        return 0
+    for row in rows:
+        print(_fmt_decision(row))
+    return 0
 
 
 # --------------------------------------------------------------------------- 采样序列与消耗速率
@@ -205,15 +497,30 @@ def consumption_rate(samples, now):
     """算消耗速率（%/分钟），返回 (速率, 依据说明)。
 
     依据优先级：
-    1. 同一窗口内跨度 ≥ MIN_RATE_SPAN_SECONDS 的采样差值——实测消耗速率，最准
-    2. 窗口平均速率——(100 - 剩余) / 窗口已过时长，只有 MiniMax 给了 window_start 算得出来
-    3. 算不出来 → (None, 说明)
+    1. 最近十分钟的实测速率——只看最近的消耗。workflow 这类长跑场景下，
+       全程平均会把突发消耗摊平：跑两小时、最后十分钟烧掉四成额度，
+       全程平均算出来是「不会耗尽」，实际一刻钟就见底。
+    2. 同一窗口内跨度 ≥ MIN_RATE_SPAN_SECONDS 的采样差值——近期样本不够新时用这条
+    3. 窗口平均速率——(100 - 剩余) / 窗口已过时长，只有 MiniMax 给了 window_start 算得出来
+    4. 算不出来 → (None, 说明)
 
     返回 None 表示算不出速率（消耗为 0，或样本不足且没有窗口起点）。
     """
     usable = [s for s in samples
               if isinstance(s, dict) and isinstance(s.get("t"), (int, float))]
     if len(usable) >= 2:
+        cutoff = now - RECENT_RATE_SPAN_SECONDS
+        recent = [s for s in usable if s["t"] >= cutoff]
+        if len(recent) >= 2:
+            span = recent[-1]["t"] - recent[0]["t"]
+            if span >= RECENT_MIN_SPAN_SECONDS:
+                used = recent[0].get("remaining", 0) - recent[-1].get("remaining", 0)
+                rate = used / (span / 60.0)
+                if rate > 0:
+                    return rate, "近期速率（最近 %.0f 分钟）" % (span / 60.0)
+                # 近期确实没消耗：这段时间不会再耗尽，别退回全程平均去吓唬人
+                return 0.0, "近期速率（最近 %.0f 分钟，期间无消耗）" % (span / 60.0)
+        # 近期样本不够新（刷新进程刚死、或者采样太稀）→ 退回全程实测速率
         first = usable[0]
         last = usable[-1]
         span = last["t"] - first["t"]
@@ -404,6 +711,7 @@ def query_minimax(token, is_cn, timeout=HTTP_TIMEOUT):
             "window_start": start_at,
             "weekly_remaining_percent": weekly,
             "weekly_reset_at": to_millis(item.get("weekly_end_time")) if weekly is not None else None,
+            "weekly_exhausted": weekly_status == 2,
         }
     raise RuntimeError("响应中找不到 model_name=general 的额度条目")
 
@@ -462,6 +770,7 @@ def query_zhipu(token, is_cn, timeout=HTTP_TIMEOUT):
         "window_start": None,
         "weekly_remaining_percent": None if weekly is None else max(0.0, 100.0 - weekly["used_percent"]),
         "weekly_reset_at": None if weekly is None else weekly["reset_at"],
+        "weekly_exhausted": weekly is not None and weekly["used_percent"] >= 100.0,
     }
 
 
@@ -522,6 +831,7 @@ def query_kimi(token, is_en, timeout=HTTP_TIMEOUT):
         "window_start": None,
         "weekly_remaining_percent": weekly_remaining,
         "weekly_reset_at": weekly_reset_at,
+        "weekly_exhausted": weekly_remaining is not None and weekly_remaining <= 0.0,
     }
 
 
@@ -606,23 +916,13 @@ def _proc_start_matches(pid, recorded):
     """
     if not isinstance(recorded, str) or not recorded.strip():
         return None
-    try:
-        out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "lstart="],
-            capture_output=True, text=True,
-            env={**os.environ, "TZ": "UTC"},
-        )
-    except Exception:
-        return None
-    if out.returncode != 0:
-        return None
-    current = out.stdout.strip()
+    current = _proc_start_of(pid)
     if not current:
         return None
     return current == recorded.strip()
 
 
-def owner_session_alive(task, now_ms=None):
+def owner_session_alive(task, now_ms=None, project_root=None):
     """登记这条任务的会话是不是还活着。
 
     上游认领任务时会补上自己的进程号（createdByPid）与那个进程的启动时刻
@@ -636,14 +936,18 @@ def owner_session_alive(task, now_ms=None):
     - 别的用户的进程 os.kill 会抛 PermissionError，那是「进程在、只是没权限」，
       不能当成「进程没了」（那会往抢别人任务的方向偏）。
 
-    没有进程号（上游还没认领过）：判不出来。如果这条任务已经存在超过
-    ORPHAN_TASK_MS，那个会话多半在调度器认领它之前就死了 —— 这恰好是最常见的死法，
-    按死了处理、接过来。owner 活着却一直没被认领，最多也就几秒
-    （调度器一起来就认领），所以这个阈值取几分钟是安全的。
+    没有进程号：可能是上游还没认领，也可能是租约键被抹掉了。这时先查那个会话
+    自己记下的主进程还在不在——owner 活着就不能抢它的任务（把活人当死人的
+    误判会让两边对同一条任务各执一词，提醒谁也发不出去）。
+    查不出来才退回时间阈值：存在超过 ORPHAN_TASK_MS 就按 owner 已经死了处理。
     """
     pid = task.get("createdByPid")
     if not isinstance(pid, int) or isinstance(pid, bool):
-        # 还没被认领过：存在够久就当 owner 已经死了
+        owner = task.get("createdBySessionId")
+        proj = project_root or task.get("createdInProject")
+        if owner and proj and session_alive(proj, owner):
+            return True
+        # 查不出来：存在够久就当 owner 已经死了
         if now_ms is None:
             now_ms = int(time.time() * 1000)
         created = task.get("createdAt")
@@ -700,7 +1004,12 @@ def read_tasks(path):
 
 
 def lock_is_held(path):
-    """Claude Code 写任务文件时会持有 .claude/scheduled_tasks.lock，锁里带 pid。"""
+    """Claude Code 写任务文件时会持有 .claude/scheduled_tasks.lock，锁里带 pid。
+
+    锁文件放了很久没人动、里面的进程号又是僵尸没被回收的时候，它其实早就不算
+    持锁了。分不清「上游还在写」和「上游的 pid 没被回收」的话，就会一直干等到
+    超时，这次提醒就彻底登记不上。
+    """
     lock = os.path.join(os.path.dirname(path), "scheduled_tasks.lock")
     try:
         with open(lock, "r", encoding="utf-8") as fh:
@@ -714,6 +1023,11 @@ def lock_is_held(path):
         return False
     try:
         os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        if time.time() - os.path.getmtime(lock) > LOCK_STALE_SECONDS:
+            return False  # 锁很久没更新了，当残留处理
     except OSError:
         return False
     return True
@@ -732,13 +1046,81 @@ def write_tasks(path, tasks):
     os.replace(tmp, path)
 
 
+def _plugin_lock_path(path):
+    return os.path.join(os.path.dirname(path), ".quota-sentinel.lock")
+
+
+def _acquire_plugin_lock(path, timeout=4.0):
+    """插件自己的写锁。
+
+    Claude Code 那个 scheduled_tasks.lock 只挡它自己，挡不住两个插件进程同时改
+    任务文件：两边都读完再各自整份写回去，后写的把先写的覆盖掉，被覆盖的那条
+    提醒就没人能撤了，到点还会误报一次「额度已经恢复」。
+    """
+    lock = _plugin_lock_path(path)
+    deadline = time.time() + timeout
+    tmp = "%s.%d.tmp" % (lock, os.getpid())
+    while True:
+        try:
+            # 先把 pid 写进临时文件，再用 link 原子地建锁：
+            # 用 O_EXCL 建空文件再写 pid，中间有个空窗——那个窗口里另一个进程读到
+            # 空文件会以为持锁者已死，把活着的锁删掉，两边一起进临界区。
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            try:
+                os.link(tmp, lock)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            return lock
+        except FileExistsError:
+            if not _lock_holder_alive(lock):
+                # 持锁的进程没了（被强杀留下的残留），清掉再来
+                try:
+                    os.remove(lock)
+                except Exception:
+                    pass
+                continue
+            if time.time() > deadline:
+                return None
+            time.sleep(0.1)
+        except Exception:
+            return None
+
+
+def _release_plugin_lock(lock):
+    if not lock:
+        return
+    try:
+        os.remove(lock)
+    except Exception:
+        pass
+
+
+def _wait_for_upstream(path, deadline):
+    """等 Claude Code 写完任务文件。
+
+    它写的时候持有 .claude/scheduled_tasks.lock，我们撞上了只能等。
+    等不到就放弃——放弃的那次要让用户知道提醒没登记上。
+    """
+    delay = 0.2
+    while lock_is_held(path):
+        if time.time() > deadline:
+            return False
+        time.sleep(delay)
+        delay = min(delay * 1.5, 1.0)
+    return True
+
+
 def upsert_task(project_root, session_id, cron, prompt):
     """登记本插件的一次性任务，返回 (动作, 任务id)。
 
     动作取值：created / unchanged / failed。
     幂等规则：
     - 本会话已登记过同一 cron → 保持不变（unchanged）。
-    - 本会话的旧任务（cron 不同）→ 重建。
+    - 本会话的旧任务（cron 不同）→ 就地改那条任务的 cron，不换任务。
     - 别的会话留下的同插件任务按 cron 到期时刻处理：到期的整条丢弃（一次性任务过期
       不补跑，留着只是死条目）；没到期的接管——createdBySessionId 改成当前会话 id，
       去掉上游认领时补的租约键。接管后 cron 与本次相同就直接用这条（unchanged），
@@ -746,156 +1128,184 @@ def upsert_task(project_root, session_id, cron, prompt):
     """
     path = tasks_file(project_root)
     now_ms = int(time.time() * 1000)
-    for attempt in range(5):
-        if lock_is_held(path):
-            time.sleep(0.3 * (attempt + 1))
+    deadline = time.time() + LOCK_WAIT_SECONDS
+    while True:
+        if not _wait_for_upstream(path, deadline):
+            return "failed", None
+        lock = _acquire_plugin_lock(path, timeout=max(0.5, deadline - time.time()))
+        if lock is None:
+            time.sleep(0.2)
             continue
-        tasks = read_tasks(path)
-        keep = []
-        others = []
-        dirty = False
-        unchanged_id = None
-        for task in tasks:
-            if not (isinstance(task, dict) and task.get("plugin") == PLUGIN_NAME):
-                keep.append(task)
-                continue
-            owner = task.get("createdBySessionId")
-            same_owner = (owner == session_id) or (not session_id and not owner)
-            if same_owner:
-                if (task.get("cron") == cron and not task.get("recurring")
-                        and unchanged_id is None):
+        try:
+            tasks = read_tasks(path)
+            keep_tasks = {}    # 原样保留的插件任务（写回时用上游那一版，保住它补的租约）
+            ours = []          # 我们新建或改过的插件任务（写回时用我们这一版）
+            unchanged_id = None
+            for task in tasks:
+                if not (isinstance(task, dict) and task.get("plugin") == PLUGIN_NAME):
+                    continue
+                owner = task.get("createdBySessionId")
+                same_owner = (owner == session_id) or (not session_id and not owner)
+                if same_owner:
+                    if (task.get("cron") == cron and not task.get("recurring")
+                            and unchanged_id is None):
+                        unchanged_id = task.get("id")
+                        keep_tasks[unchanged_id] = task
+                    elif unchanged_id is None and not task.get("recurring"):
+                        # cron 变了：就地改这条任务的 cron，别撤掉重建。
+                        # 重建会换 id，而运行中写进去的新任务调度器不认领，
+                        # 永远投递不了；改 cron 还能保住调度器已经认领的租约。
+                        changed = dict(task)
+                        changed["cron"] = cron
+                        changed["prompt"] = prompt
+                        unchanged_id = changed.get("id")
+                        ours.append(changed)
+                    continue  # 重复条目（或循环任务）：丢掉
+                # 别的会话留下的
+                if cron_is_expired(task.get("cron"), task.get("createdAt"), now_ms):
+                    continue  # 已到期：过期不补跑，留着只是死条目
+                if owner_session_alive(task, now_ms, project_root):
+                    # 登记它的会话还活着，它自己的调度器会认领并投递 —— 不抢。
+                    if task.get("cron") != cron or not session_id:
+                        # cron 不同 = 过期窗口；没有 session id = 接不了管（认领要看会话 id）。
+                        continue
+                    if unchanged_id is not None:
+                        continue  # 同 cron 已有，别让同一个提醒响两次
                     unchanged_id = task.get("id")
-                    keep.append(task)
-                else:
-                    dirty = True  # 本会话的旧任务（或重复），重建
-                continue
-            others.append(task)
-        for task in others:
-            if cron_is_expired(task.get("cron"), task.get("createdAt"), now_ms):
-                dirty = True  # 已到期：过期不补跑，留着只是死条目
-                continue
-            if owner_session_alive(task, now_ms):
-                # 登记它的会话还活着，它自己的调度器会认领并投递 —— 不抢。
+                    keep_tasks[unchanged_id] = task
+                    continue
+                # 登记它的会话已经结束，没人能投递给 —— 接过来。到期时刻还没到，
+                # 接过来才有机会响。
                 if task.get("cron") != cron or not session_id:
-                    # cron 不同 = 过期窗口；没有 session id = 接不了管（认领要看会话 id）。
-                    # 两种都由本次登记的那条取代。
-                    dirty = True
+                    # cron 不同 = 过期窗口（窗口重置时刻挪了）；没有 session id = 接不了管
+                    #（上游认领看的是会话 id）。
                     continue
                 if unchanged_id is not None:
-                    dirty = True  # 同 cron 已有，别让同一个提醒响两次
-                    continue
-                keep.append(task)  # 同 cron、归属还活着：沿用它，不再登记第二条
+                    continue  # 同 cron 已有，别让同一个提醒响两次
+                # 接管：createdBySessionId 换成当前会话（上游认领的第一条件），
+                # 删掉上游认领时补的租约键——那是它自己的凭据，留着会让「谁持有租约」变含糊。
+                taken = dict(task)
+                taken["createdBySessionId"] = session_id
+                taken.pop("createdByPid", None)
+                taken.pop("createdByProcStart", None)
+                unchanged_id = taken.get("id")
+                ours.append(taken)
+
+            created_new = False
+            if unchanged_id is None:
+                task = {
+                    "id": secrets.token_hex(4),
+                    "cron": cron,
+                    "prompt": prompt,
+                    "createdAt": now_ms,
+                    "createdInProject": project_root,
+                    "plugin": PLUGIN_NAME,
+                }
+                # createdBySessionId 必须是当前会话，任务才会在本会话被认领执行；
+                # 取不到 session id 时直接省略，交给租约判定兜底，避免任务永远不触发。
+                #
+                # 不写 createdByPid / createdByProcStart：那是 Claude Code 认领任务时补的
+                # （记的是它自己的进程号与启动时刻），写了我们的进程号会把它冲掉，
+                # 认领就失效了。
+                if session_id:
+                    task["createdBySessionId"] = session_id
+                ours.append(task)
                 unchanged_id = task.get("id")
+                created_new = True
+
+            # 写之前重读一遍：上游可能在我们读完之后又写进了别的任务。
+            # 我们这一写是整份覆盖，不带上人家刚写的，那条就没了——
+            # 用户在 Claude Code 里排的其它定时任务会被悄悄删掉。
+            fresh = read_tasks(path)
+            out = []
+            for t in fresh:
+                if isinstance(t, dict) and t.get("plugin") == PLUGIN_NAME:
+                    continue  # 插件任务由下面统一放
+                out.append(t)  # 上游的条目原样带上
+            out.extend(ours)
+            for tid, original in keep_tasks.items():
+                # 用上游那一版：它可能刚给这条补上租约（认领），我们手上是旧的。
+                # 上游已经把它删掉了的话就用我们读到的那版，别写出个只剩 id 的空壳。
+                picked = None
+                for t in fresh:
+                    if isinstance(t, dict) and t.get("id") == tid:
+                        picked = t
+                        break
+                out.append(picked if picked is not None else original)
+            try:
+                if lock_is_held(path):
+                    continue  # 上游正持锁（可能正在写），重来一遍
+                write_tasks(path, out)
+            except Exception:
+                time.sleep(0.3)
                 continue
-            # 登记它的会话已经结束，没人能投递给 —— 接过来。到期时刻还没到，
-            # 接过来才有机会响。
-            if task.get("cron") != cron or not session_id:
-                # cron 不同 = 过期窗口（窗口重置时刻挪了）；没有 session id = 接不了管
-                #（上游认领看的是会话 id）。两种都由本次登记的那条取代。
-                dirty = True
-                continue
-            if unchanged_id is not None:
-                dirty = True  # 同 cron 已有，别让同一个提醒响两次
-                continue
-            # 接管：createdBySessionId 换成当前会话（上游认领的第一条件），
-            # 删掉上游认领时补的租约键——那是它自己的凭据，留着会让「谁持有租约」变含糊。
-            task = dict(task)
-            task["createdBySessionId"] = session_id
-            task.pop("createdByPid", None)
-            task.pop("createdByProcStart", None)
-            keep.append(task)
-            unchanged_id = task.get("id")
-            dirty = True
-        if unchanged_id is not None:
-            # 本会话已登记过同一 cron（或是刚接管的）：不新建，只在必要时把文件落盘。
-            if dirty:
-                try:
-                    write_tasks(path, keep)
-                except Exception:
-                    time.sleep(0.3)
-                    continue
-            return "unchanged", unchanged_id
-        task = {
-            "id": secrets.token_hex(4),
-            "cron": cron,
-            "prompt": prompt,
-            "createdAt": now_ms,
-            "createdInProject": project_root,
-            "plugin": PLUGIN_NAME,
-        }
-        # createdBySessionId 必须是当前会话，任务才会在本会话被认领执行；
-        # 取不到 session id 时直接省略，交给租约判定兜底，避免任务永远不触发。
-        #
-        # 不写 createdByPid / createdByProcStart：那是 Claude Code 认领任务时补的
-        # （记的是它自己的进程号与启动时刻），写了我们的进程号会把它冲掉，
-        # 认领就失效了。
-        if session_id:
-            task["createdBySessionId"] = session_id
-        keep.append(task)
-        try:
-            write_tasks(path, keep)
-        except Exception:
-            time.sleep(0.3)
-            continue
-        return "created", task["id"]
-    return "failed", None
+            return ("created" if created_new else "unchanged"), unchanged_id
+        finally:
+            _release_plugin_lock(lock)
 
 
-def _session_tasks(state, project_root):
-    """state 里某个项目下按会话记录的任务表。
-
-    两层分组是必要的：hook-state.json 是全局单份，多项目共用。
-    只按会话分组的话，一个项目的清理会误删另一个项目的记录。
-    """
-    tasks = state.get("tasks")
-    if not isinstance(tasks, dict):
-        tasks = {}
-        state["tasks"] = tasks
-    per_project = tasks.get(project_root)
-    if not isinstance(per_project, dict):
-        per_project = {}
-        tasks[project_root] = per_project
-    return per_project
-
-
-def _session_task(state, project_root, session_id):
+def _session_task(state):
     """本会话登记的任务记录，没有就返回 None。"""
-    if not session_id:
-        return None
-    entry = _session_tasks(state, project_root).get(session_id)
+    entry = (state or {}).get("task")
     return entry if isinstance(entry, dict) else None
 
 
-def _remember_session_task(state, project_root, session_id, task_id, cron):
-    if not session_id:
-        return
-    _session_tasks(state, project_root)[session_id] = {"id": task_id, "cron": cron}
+def _remember_session_task(state, task_id, cron):
+    state["task"] = {"id": task_id, "cron": cron}
 
 
-def _forget_session_task(state, project_root, session_id):
-    if not session_id:
-        return
-    _session_tasks(state, project_root).pop(session_id, None)
+def _forget_session_task(state):
+    state.pop("task", None)
 
 
-def _prune_session_tasks(state, project_root):
-    """清掉 state 里那些任务文件里已经不存在的记录。
+def _prune_session_task(state, project_root):
+    """清掉「任务文件里已经不存在」的那条记录。
 
-    任务被 Claude Code 触发后会自动从文件里删掉，state 里的记录就成了过期的，
+    任务被 Claude Code 触发后会自动从文件里删掉，记录就成了过期的，
     留着会让撤销逻辑去找一个不存在的任务。
-
-    只清当前项目的——别的项目的任务文件不在这个路径下，清了就是误删。
     """
-    tasks = _session_tasks(state, project_root)
-    if not tasks:
+    entry = _session_task(state)
+    if not entry:
         return False
     alive = set(t.get("id") for t in read_tasks(tasks_file(project_root))
                 if isinstance(t, dict))
-    stale = [sid for sid, entry in tasks.items()
-             if isinstance(entry, dict) and entry.get("id") not in alive]
-    for sid in stale:
-        tasks.pop(sid, None)
-    return bool(stale)
+    if entry.get("id") in alive:
+        return False
+    _forget_session_task(state)
+    return True
+
+
+def _task_owner(project_root, task_id):
+    """这条任务现在归谁（createdBySessionId）。"""
+    for task in read_tasks(tasks_file(project_root)):
+        if isinstance(task, dict) and task.get("id") == task_id:
+            return task.get("createdBySessionId")
+    return None
+
+
+def _withdraw_dead_owners(project_root, session_id=""):
+    """撤掉本项目里「登记它的会话已经结束」的任务，返回撤掉了几条。
+
+    额度恢复时，这些任务既没人会认领（会话没了），也没人会撤（它属于别的会话），
+    留着就是过时的死条目，到点了还会响一声「额度已经恢复」。
+    别的会话还活着的任务不动——那是它在等的提醒。
+    """
+    path = tasks_file(project_root)
+    now_ms = int(time.time() * 1000)
+    targets = []
+    for task in read_tasks(path):
+        if not (isinstance(task, dict) and task.get("plugin") == PLUGIN_NAME):
+            continue
+        if task.get("createdBySessionId") == session_id:
+            continue
+        if owner_session_alive(task, now_ms, project_root):
+            continue
+        targets.append(task.get("id"))
+    removed = 0
+    for task_id in targets:
+        if task_id and withdraw_task(project_root, session_id, task_id):
+            removed += 1
+    return removed
 
 
 def withdraw_task(project_root, session_id, task_id):
@@ -910,29 +1320,39 @@ def withdraw_task(project_root, session_id, task_id):
     任务 id 对不上就不动（别误删别的任务）。
     """
     path = tasks_file(project_root)
-    for _ in range(5):
-        if lock_is_held(path):
-            time.sleep(0.3)
-            continue
-        tasks = read_tasks(path)
-        keep = []
-        removed = False
-        for task in tasks:
-            if (isinstance(task, dict) and task.get("id") == task_id
-                    and task.get("plugin") == PLUGIN_NAME
-                    and _same_project(task.get("createdInProject"), project_root)):
-                removed = True
-                continue
-            keep.append(task)
-        if not removed:
+    deadline = time.time() + LOCK_WAIT_SECONDS
+    while True:
+        if not _wait_for_upstream(path, deadline):
             return False
-        try:
-            write_tasks(path, keep)
-        except Exception:
-            time.sleep(0.3)
+        lock = _acquire_plugin_lock(path, timeout=max(0.5, deadline - time.time()))
+        if lock is None:
+            time.sleep(0.2)
             continue
-        return True
-    return False
+        try:
+            # 写之前才读文件：上游可能在我们读完之后又写进了别的任务，
+            # 我们这一写是整份覆盖，不带上人家刚写的，那条就没了。
+            fresh = read_tasks(path)
+            removed = False
+            out = []
+            for task in fresh:
+                if (isinstance(task, dict) and task.get("id") == task_id
+                        and task.get("plugin") == PLUGIN_NAME
+                        and _same_project(task.get("createdInProject"), project_root)):
+                    removed = True
+                    continue
+                out.append(task)
+            if not removed:
+                return False
+            try:
+                if lock_is_held(path):
+                    continue
+                write_tasks(path, out)
+            except Exception:
+                time.sleep(0.3)
+                continue
+            return True
+        finally:
+            _release_plugin_lock(lock)
 
 
 def withdraw_expired_tasks(project_root, session_id=""):
@@ -1106,6 +1526,40 @@ def _lock_holder_alive(run_lock):
     return True
 
 
+def _acquire_run_lock(run_lock):
+    """抢后台刷新进程的运行锁。抢不到返回 False（已经有别的刷新进程在跑）。
+
+    先把 pid 写进临时文件，再用 link 原子地建锁：用 O_EXCL 建空文件再写 pid
+    中间有个空窗，那个窗口里另一个进程读到空文件会以为持锁者已死，把锁删掉
+    自己拿一份——几个会话同时启动就会一起拉起好几个刷新进程，抢同一个快照、
+    抢同一个采样文件。
+    """
+    for attempt in range(2):
+        tmp = "%s.%d.tmp" % (run_lock, os.getpid())
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            try:
+                os.link(tmp, run_lock)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            return True
+        except FileExistsError:
+            if attempt == 0 and _lock_holder_alive(run_lock):
+                return False
+            # 锁里的进程已经死了（上次被强杀留下的残留），清掉再来一次
+            try:
+                os.remove(run_lock)
+            except Exception:
+                pass
+        except Exception:
+            return False
+    return False
+
+
 def refresh_loop():
     """后台守护循环：定期刷新快照，供 claude-hud 的 externalUsagePath 读取。
 
@@ -1123,24 +1577,9 @@ def refresh_loop():
     # 进程被强杀（SIGKILL）时信号处理跑不到，锁文件会留下，之后再也起不来。
     # 所以拿不到锁时先看锁里的 pid 还活着没有：死了就清掉锁再来一次。
     run_lock = refresher_pid_path() + ".run"
-    for attempt in range(2):
-        try:
-            lock_fd = os.open(run_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            # 把自己的 pid 写进锁文件：下次遇到残留锁时才能判断持锁进程死活。
-            os.write(lock_fd, str(os.getpid()).encode("utf-8"))
-            os.close(lock_fd)
-            break
-        except FileExistsError:
-            if attempt == 0 and _lock_holder_alive(run_lock):
-                sys.stderr.write("%s 已有刷新进程在跑，本进程退出\n" % MARKER)
-                return 0
-            # 锁里的进程已经死了（上次被强杀留下的残留），清掉再来一次
-            try:
-                os.remove(run_lock)
-            except Exception:
-                pass
-        except Exception:
-            break
+    if not _acquire_run_lock(run_lock):
+        sys.stderr.write("%s 已有刷新进程在跑，本进程退出\n" % MARKER)
+        return 0
     # 自己登记 pid：手动起这个进程时也要能被下次 hook 认出来，
     # 否则 hook 看到旧 pid 已死会再拉一个，变成两个刷新进程。
     try:
@@ -1163,8 +1602,15 @@ def refresh_loop():
             signal.signal(sig, _cleanup)
         except Exception:
             pass
+    ticks = 0
     while True:
-        if idle_seconds() > idle_timeout:
+        ticks += 1
+        if ticks % 60 == 0:  # 大约一小时清一次过期的会话状态
+            prune_session_states()
+        # 退出条件：既没有 hook 活动，也没有活着的会话。
+        # 只看心跳的话，workflow 跑超过两小时（期间没有任何 hook 事件）就会误退出，
+        # 状态栏的额度数字不再更新，采样也断了，消耗速率就预测不出来。
+        if idle_seconds() > idle_timeout and not live_session_pids():
             sys.stderr.write("%s 长时间空闲，后台刷新进程退出\n" % MARKER)
             try:
                 os.remove(refresher_pid_path())
@@ -1354,7 +1800,7 @@ def print_registered_tasks():
         print("    %s（cron %s）" % (task.get("id") or "?", cron))
 
 
-def build_prompt(info, remaining, reset_text):
+def build_prompt(info, remaining, reset_text, window_name="5 小时"):
     """定时任务触发时交给 Claude 的提示。
 
     这里不能写死脚本的绝对路径：插件装在 ~/.claude/plugins/cache/<市场>/<插件>/<版本>/
@@ -1362,11 +1808,11 @@ def build_prompt(info, remaining, reset_text):
     所以改用插件命令——命令由 Claude Code 解析，指向当前装着的版本。
     """
     return (
-        "%s %s 的 5 小时限额预计已于 %s 恢复（登记时剩余额度 %.1f%%）。"
+        "%s %s 的 %s 限额预计已于 %s 恢复（登记时剩余额度 %.1f%%）。"
         "请用 `/quota-sentinel:quota` 命令重新查询当前额度："
-        "若 5 小时桶已恢复（剩余百分比高于阈值且状态正常），提示用户可以继续此前因限额中断的任务；"
+        "若该额度已恢复（剩余百分比高于阈值且状态正常），提示用户可以继续此前因限额中断的任务；"
         "若仍处于耗尽状态，说明当前剩余百分比与下一次恢复时间，不要擅自重跑用户的任务。"
-        % (MARKER, info["label"], reset_text, remaining)
+        % (MARKER, info["label"], window_name, reset_text, remaining)
     )
 
 
@@ -1467,6 +1913,8 @@ def start_refresher():
 def main():
     if "--check" in sys.argv:
         return check_command()
+    if "--decisions" in sys.argv:
+        return decisions_command(sys.argv)
     if "--statusline" in sys.argv or "--quota-only" in sys.argv:
         return statusline_command(quota_only="--quota-only" in sys.argv)
     if "--refresh-loop" in sys.argv:
@@ -1503,19 +1951,56 @@ def main():
     start_refresher()
 
     state = read_state()
-    hook_state = read_hook_state()
+    session_state = read_session_state(project_root, session_id)
     now = time.time()
-    if _prune_session_tasks(hook_state, project_root):
-        write_hook_state(hook_state)
+
+    def record(**fields):
+        """把这一次的判定写进日志。
+
+        事后查「这个会话为什么没登记提醒」「它登记过又为什么撤了」全靠这条日志。
+        """
+        entry = {
+            "ts": now,
+            "time": datetime.fromtimestamp(now).astimezone().strftime("%m-%d %H:%M:%S"),
+            "event": event,
+            "session": session_id,
+            "project": project_root,
+            "pid": os.getpid(),
+            "transcript": payload.get("transcript_path"),
+        }
+        entry.update(fields)
+        append_decision(entry)
+
+    # 记下这次会话的 Claude Code 主进程号（hook 是 Claude Code 直接拉起来的，
+    # 父进程就是它自己）。workflow 跑很久没有 hook 事件时，后台刷新进程靠它判断
+    # 「还有会话在用」；判断别的会话是死是活也靠它。
+    session_state["pid"] = os.getppid()
+    session_state["started"] = _proc_start_of(os.getppid())
+    session_state["session_id"] = session_id
+    write_session_state(project_root, session_id, session_state)
+
+    if _prune_session_task(session_state, project_root):
+        write_session_state(project_root, session_id, session_state)
     interval = float(os.environ.get("QUOTA_SENTINEL_RECHECK_INTERVAL", DEFAULT_RECHECK_INTERVAL))
     threshold = float(os.environ.get("QUOTA_SENTINEL_THRESHOLD", DEFAULT_THRESHOLD_PERCENT))
 
     # UserPromptSubmit 与 Stop 做节流，避免每次提问/每轮回答都打一次配额接口。
-    # 节流键存在 hook 自己的状态文件里——后台刷新进程写的是另一份文件，
-    # 共用一个文件时后台会用旧副本把这里刚写的节流键抹掉。
+    # 节流键按「事件 + 会话」分开存在本会话自己的状态文件里。以前全机共用一个键，
+    # 三个后果：会话开始后的 30 分钟里 Stop 一句话都不说（SessionStart 刚写上这个键）；
+    # 任意一场会话启动会让别的项目也闭嘴半小时；接口失败一次也写这个键，
+    # 等于一次抖动换 30 分钟静默。
+    checks = session_state.get("checks") or {}
     if event in ("UserPromptSubmit", "Stop"):
-        last = float(hook_state.get("last_hook_check_at") or 0)
+        last = float(checks.get(event) or 0)
         if now - last < interval:
+            record(action="跳过（节流）",
+                   note="距上次检查 %.0f 秒，节流窗口 %d 秒" % (now - last, interval))
+            return 0
+        # 接口刚失败过：只挡一分钟，别把正常路径也堵上
+        failed_at = float(session_state.get("error_at") or 0)
+        if now - failed_at < ERROR_RETRY_INTERVAL:
+            record(action="跳过（接口刚失败）",
+                   note="距上次接口失败 %.0f 秒" % (now - failed_at))
             return 0
 
     env = load_settings()
@@ -1524,8 +2009,11 @@ def main():
         state["last_check_at"] = now
         state["last_error"] = error
         write_state(state)
-        hook_state["last_hook_check_at"] = now
-        write_hook_state(hook_state)
+        # 接口失败只记一个短窗口的错，别写进正常节流键：
+        # 一次抖动换来半小时静默，比再查一次接口亏得多。
+        session_state["error_at"] = now
+        write_session_state(project_root, session_id, session_state)
+        record(action="查询失败", note=error)
         sys.stderr.write("[quota-sentinel] %s\n" % error)
         return 0
 
@@ -1542,14 +2030,34 @@ def main():
         "last_error": None,
     })
     write_state(state)
-    hook_state["last_hook_check_at"] = now
-    write_hook_state(hook_state)
+    checks = session_state.get("checks") or {}
+    checks[event] = now
+    session_state["checks"] = checks
+    write_session_state(project_root, session_id, session_state)
     write_snapshot(info)
     samples = record_sample(info, now)
 
     # 判定：优先用预测（「这个窗口重置前会不会耗尽」），剩余百分比阈值兜底。
     will_exhaust, reason = predict_exhaustion(samples, info, now)
-    near_limit = will_exhaust or remaining <= threshold or info.get("exhausted")
+    five_hour_low = will_exhaust or remaining <= threshold or info.get("exhausted")
+    # 周桶也要参与判定。周额度用完的话，用户会被拒到周窗口重置（最长好几天），
+    # 光盯着 5 小时那个桶会以为一切正常——什么提醒都不登记，什么话都不说。
+    weekly_remaining = info.get("weekly_remaining_percent")
+    weekly_low = bool(info.get("weekly_exhausted")) or (
+        weekly_remaining is not None and weekly_remaining <= threshold)
+    near_limit = five_hour_low or weekly_low
+
+    # 判定日志里要有的公共部分：额度、速率、预测。
+    rate_value, rate_basis = consumption_rate(samples, now)
+    quota_info = {
+        "five_hour_remaining": remaining,
+        "weekly_remaining": weekly_remaining,
+        "exhausted": bool(info.get("exhausted")),
+        "weekly_exhausted": bool(info.get("weekly_exhausted")),
+        "reset_at": reset_at,
+        "weekly_reset_at": info.get("weekly_reset_at"),
+    }
+    rate_info = {"value": rate_value, "basis": rate_basis}
 
     if not near_limit:
         # 额度不会耗尽（或已恢复）。先撤掉已经到期的同插件任务：一次性任务过期不补跑，
@@ -1557,14 +2065,21 @@ def main():
         stale = withdraw_expired_tasks(project_root, session_id)
         # 本会话登记的提醒任务同样撤销。不撤销的话，那个任务到点还会触发，
         # 提醒用户「额度可以恢复了」——而额度早就好了。
-        mine = _session_task(hook_state, project_root, session_id)
+        mine = _session_task(session_state)
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
-            _forget_session_task(hook_state, project_root, session_id)
-            write_hook_state(hook_state)
-        if stale:
-            message = ("%s %s。之前登记的定时提醒已过期未触发，已撤销；"
-                       "额度现在可用，可以继续之前中断的任务。"
+            _forget_session_task(session_state)
+        # 别的会话留下、而那个会话已经结束的任务：没人会认领它，也没人会撤它。
+        # 额度都恢复了，这些就是过时的死条目，一并撤掉。
+        orphans = _withdraw_dead_owners(project_root, session_id)
+        write_session_state(project_root, session_id, session_state)
+        record(action="额度充足，没登记提醒", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason,
+               withdrawn={"过期": stale, "死会话的": orphans},
+               task={"id": (mine or {}).get("id")})
+        if stale or orphans:
+            message = ("%s %s。之前的定时提醒已经用不上了（过期未触发，或者登记它的会话"
+                       "已经结束），已撤销；额度现在可用，可以继续之前中断的任务。"
                        % (MARKER, describe_quota(info)))
             sys.stderr.write(message + "\n")
             emit_hook_message(message)
@@ -1574,42 +2089,81 @@ def main():
             emit_hook_message(message)
         return 0
 
-    if not reset_at:
+    # 登记到哪个窗口的重置时刻：5 小时优先（它先恢复）。
+    if five_hour_low:
+        target_reset_at = reset_at
+        window_name = "5 小时"
+        window_remaining = remaining
+        window_reset_text = format_reset(info)
+    else:
+        target_reset_at = info.get("weekly_reset_at")
+        window_name = "一周"
+        window_remaining = weekly_remaining
+        window_reset_text = format_weekly_reset(info)
+
+    if not target_reset_at:
+        record(action="没登记（接口没给恢复时刻）", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason, window=window_name)
         sys.stderr.write("[quota-sentinel] 额度接近上限但接口未给出恢复时刻，无法登记定时任务\n")
         return 0
 
-    lead = reset_at / 1000.0 - now
+    lead = target_reset_at / 1000.0 - now
     if lead < DEFAULT_MIN_LEAD_SECONDS:
-        sys.stderr.write("[quota-sentinel] 距离恢复仅 %.0f 秒，本轮不登记定时任务\n" % lead)
+        # 恢复就在眼前，登不上任务也无所谓——但要把「还有多久恢复」告诉用户，
+        # 别让他干等着。
+        message = ("%s %s。%s 额度 %.0f 秒后恢复，本轮不再登记定时任务。"
+                   % (MARKER, describe_quota(info), window_name, lead))
+        record(action="没登记（马上就恢复了）", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason, window=window_name,
+               note="%.0f 秒后恢复" % lead)
+        sys.stderr.write(message + "\n")
+        emit_hook_message(message)
         return 0
 
-    cron, target = build_cron(reset_at)
+    cron, target = build_cron(target_reset_at)
     if cron is None:
+        record(action="没登记（cron 算不出来）", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason, window=window_name)
         return 0
 
-    prompt = build_prompt(info, remaining, format_reset(info))
-    mine = _session_task(hook_state, project_root, session_id)
+    prompt = build_prompt(info, window_remaining, window_reset_text, window_name)
+    mine = _session_task(session_state)
 
     if event == "Stop":
-        # Stop 跑在会话运行中，此时写进任务文件的任务接不住：Claude Code 的调度器
-        # 只在会话启动时任务文件非空才挂上，运行中写入的任务不会被接管。
-        # 「createdByPid 一直是 null」只是复核里的观察，不是定论（null 也可能只是还没被认领），
-        # 复核一第 3 问尚未验证——这里按观察处理，不当结论用。
-        # 所以这里只提示，登记留到下一次会话开始——那时调度器会读到这个任务。
-        if mine:
-            # 本会话已经登记过任务了（SessionStart 时登记的），那条会被调度器接管，
-            # 不用重复提示。只在恢复时刻变了时才需要动它。
-            if mine.get("cron") == cron:
-                return 0
-        message = (
-            "%s 5 小时限额接近耗尽：%s（%s）。%s"
-            % (MARKER, describe_quota(info), reason,
-               ("已登记定时任务 %s，将于 %s 提醒你确认额度是否恢复。"
-                % (mine.get("id"), target.strftime("%Y-%m-%d %H:%M:%S"))
-                if mine else
-                "本会话已在运行中，此时登记的定时任务不会被调度器接管，"
-                "提醒将在你下次开始会话时登记。"))
-        )
+        # Stop 跑在会话运行中，这一轮结束后会话就结束了。
+        # 现在写进任务文件的任务，这一场的调度器接不住（它只在会话启动时接管），
+        # 但下一场会话会把它接过来——所以照样登记，别让提醒就这么丢了。
+        # 会话开始时就登记过、恢复时刻也没变的，那条不用再动。
+        if mine and mine.get("cron") == cron:
+            record(action="沿用已登记的提醒", quota=quota_info, rate=rate_info,
+                   prediction=will_exhaust, reason=reason, window=window_name,
+                   task={"id": mine.get("id"), "cron": cron,
+                         "owner": session_id, "window": window_name})
+            return 0
+        action, task_id = upsert_task(project_root, session_id, cron, prompt)
+        if action in ("created", "unchanged"):
+            if _task_owner(project_root, task_id) == session_id:
+                _remember_session_task(session_state, task_id, cron)
+                write_session_state(project_root, session_id, session_state)
+        if action == "failed":
+            message = (
+                "%s %s 限额接近耗尽：%s（%s）。任务文件正被别的地方占用，"
+                "提醒这次没能登记上；下次开始会话时会再试一次。"
+                % (MARKER, window_name, describe_quota(info), reason)
+            )
+        else:
+            message = (
+                "%s %s 限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 提醒你"
+                "确认额度是否恢复；这一场会话结束后由下一场接手，到点会送达。"
+                % (MARKER, window_name, describe_quota(info), reason, task_id,
+                   target.strftime("%Y-%m-%d %H:%M:%S"))
+            )
+        record(action="登记失败（任务文件被占）" if action == "failed" else "登记提醒（Stop）",
+               quota=quota_info, rate=rate_info, prediction=will_exhaust, reason=reason,
+               window=window_name,
+               task={"id": task_id, "cron": cron, "owner": session_id,
+                     "window": window_name},
+               note="这一场接不住，下一场会话接手后送达")
         sys.stderr.write(message + "\n")
         emit_hook_message(message)
         return 0
@@ -1620,34 +2174,65 @@ def main():
         # 改的是已存在的任务文件内容，不是新增，调度器仍会认领。
         if not mine:
             message = (
-                "%s 5 小时限额接近耗尽：%s（%s）。"
+                "%s %s 限额接近耗尽：%s（%s）。"
                 "本会话已在运行中，此时登记的定时任务不会被调度器接管，"
                 "提醒将在你下次开始会话时登记。"
-                % (MARKER, describe_quota(info), reason)
+                % (MARKER, window_name, describe_quota(info), reason)
             )
+            record(action="只提示（等下一场会话登记）", quota=quota_info, rate=rate_info,
+                   prediction=will_exhaust, reason=reason, window=window_name)
             sys.stderr.write(message + "\n")
             emit_hook_message(message)
             return 0
         if mine.get("cron") == cron:
+            record(action="沿用已登记的提醒", quota=quota_info, rate=rate_info,
+                   prediction=will_exhaust, reason=reason, window=window_name,
+                   task={"id": mine.get("id"), "cron": cron,
+                         "owner": session_id, "window": window_name})
             return 0
-        # cron 变了：替换掉已有那条
-        withdraw_task(project_root, session_id, mine.get("id"))
+        # cron 变了：交给下面 upsert_task 就地改那条任务的 cron。
+        # 这里不能先撤掉重建——换 id 的新任务是运行中写进去的，调度器不认领，
+        # 永远投递不了。
 
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
+    owner_now = _task_owner(project_root, task_id) if task_id else None
     if action in ("created", "unchanged"):
-        # unchanged 也要记：接管走的是 unchanged，不记进 hook-state 的话，
-        # 额度恢复时 withdraw_task 找不到这条，用户会在额度早就好了之后还被提醒一次。
-        _remember_session_task(hook_state, project_root, session_id, task_id, cron)
-        write_hook_state(hook_state)
+        # 只记自己真拥有的那条：
+        # - 接管走的是 unchanged，接管之后 owner 已经换成当前会话，要记
+        #   （不记的话额度恢复时撤不掉，用户会在额度早就好了之后还被提醒一次）；
+        # - 沿用别的活会话那条任务时不能记成自己的，不然额度一恢复，本会话的 Stop
+        #   会把对方还在等的提醒撤掉。
+        if owner_now == session_id:
+            _remember_session_task(session_state, task_id, cron)
+            write_session_state(project_root, session_id, session_state)
+    if action == "created":
+        record(action="登记提醒", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason, window=window_name,
+               task={"id": task_id, "cron": cron, "owner": owner_now,
+                     "window": window_name})
+    elif action == "unchanged":
+        record(action="沿用本会话已登记的提醒" if owner_now == session_id
+               else "沿用别的会话的提醒（没抢）",
+               quota=quota_info, rate=rate_info, prediction=will_exhaust,
+               reason=reason, window=window_name,
+               task={"id": task_id, "cron": cron, "owner": owner_now,
+                     "window": window_name})
     if action == "created":
         message = (
-            "%s 5 小时限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
-            % (MARKER, describe_quota(info), reason, task_id, target.strftime("%Y-%m-%d %H:%M:%S"))
+            "%s %s 限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
+            % (MARKER, window_name, describe_quota(info), reason, task_id,
+               target.strftime("%Y-%m-%d %H:%M:%S"))
         )
         sys.stderr.write(message + "\n")
         emit_hook_message(message)
     elif action == "failed":
-        sys.stderr.write("[quota-sentinel] 写入定时任务失败\n")
+        # 没登记上要说一声：用户等着那条提醒，悄悄失败他只会以为插件坏了。
+        message = ("%s 任务文件正被别的地方占用，提醒这次没能登记上；"
+                   "下次开始会话时会再试一次。" % MARKER)
+        record(action="登记失败（任务文件被占）", quota=quota_info, rate=rate_info,
+               prediction=will_exhaust, reason=reason, window=window_name)
+        sys.stderr.write(message + "\n")
+        emit_hook_message(message)
     return 0
 
 
