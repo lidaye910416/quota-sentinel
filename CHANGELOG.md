@@ -1,6 +1,51 @@
 # quota-sentinel 修改说明
 
-插件版本：`0.5.0`　　文档版本：`v2.3`　　日期：2026-12-18
+插件版本：`0.5.1`　　文档版本：`v2.4`　　日期：2026-12-20
+
+---
+
+## v2.4（对应插件 v0.5.1）
+
+### 定时提醒认领不到——修好「任务没人接」这条链路
+
+排查结论：任务本身写对了（12-19 21:12 由一个 Orca worker 会话写进
+`scheduled_tasks.json`，cron `7 2 20 12 *`），上游也认领过（认领后自己补上了
+`createdByPid`/`createdByProcStart`）。但那个会话 21:14 就结束了，02:07 到点时
+项目里没有活着的会话，**错过的任务不补跑**，提醒永远发不出来。
+
+修法分两半：
+
+1. **别的会话留下的未到期任务，只有登记它的会话确实结束时才由当前会话接管**。
+   判断依据是上游认领时写的租约进程号还在不在：还在说明那个会话活着，它自己的调度器会
+   认领并投递，不抢也不删；进程没了才接过来（把 `createdBySessionId` 改成当前会话 id、
+   删掉上游认领时补的租约键）。cron 变了的那条按过期处理，由当前会话登记的新任务取代。
+2. **额度已经恢复但提醒没响时，由插件自己说一次**。到期的同插件任务会被撤掉，
+   并发一条消息说明当前额度——提醒虽然没响，结论不会丢。
+
+到期判断一律按 cron 的到期时刻算，不再按任务年龄（24 小时）和 cron 跨度不匹配，
+会误删同 cron 的活任务。
+
+实测（claude.exe v2.1.352，真实会话）：
+
+```
+[ScheduledTasks] scheduler start() — enabled=false, hasTasks=true
+[ScheduledTasks] scheduled 25977f6b for 2026-12-20T13:04:00.000Z
+[ScheduledTasks] firing 25977f6b
+```
+
+接管后的任务文件（`id`/`cron`/`prompt`/`createdAt` 原样保留，租约键已删）：
+
+```json
+{"id": "25977f6b", "cron": "4 13 20 12 *", "prompt": "旧的提示",
+ "createdBySessionId": "baedd8a2-30b5-48d1-bd06-6cedd5df8a06",
+ "createdInProject": "/Users/jasonlee/dengdeng-three-end", "plugin": "quota-sentinel@quota-sentinel"}
+```
+
+顺带把文档里几条当结论写的旧结论降级成实测口径：hook 与调度器启动的先后顺序
+没有定论（复核一测到 hook 先，复核二测到调度器先）；「createdByPid 一直是 null」
+是未验证的观察（null 也可能只是还没被认领）。上游认领看的是
+`createdBySessionId` 等于当前会话 id——「租约已释放且项目匹配也能认领」这句没有
+对照实验支撑，代码里也不依赖它。
 
 ---
 

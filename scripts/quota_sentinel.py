@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """quota-sentinel：读取当前大模型的 5 小时限额，预测它会不会耗尽，并在 Claude Code 定时任务队列里登记一次性提醒。
 
-机制依据（2026-12-18 对 claude.exe v2.1.352 实测，不是文档推断）：
+机制依据（2026-12-18/19 两轮复核 claude.exe v2.1.352，不是文档推断）：
 - 定时任务落盘在 <projectRoot>/.claude/scheduled_tasks.json。
 - **调度器只在会话启动时该文件里已有任务时才启动**（debug 日志：
   "[ScheduledTasks] scheduler start() — enabled=false, hasTasks=false" 对比 "hasTasks=true"）。
-  会话运行中写入的任务，运行中的会话不接管——createdByPid 一直是 null，到点也不 fire。
-- **createdBySessionId 必须等于当前活跃会话的 id**。对照实验：等于当前会话 → 认领；
-  不存在的 id → 不认领；另一个真实存在的会话 id → 也不认领。
-- **SessionStart hook 跑在调度器启动之前**（日志相邻两行相差 12 毫秒）。hook 写完任务文件，
-  调度器随后启动时读到 hasTasks=true，于是挂上监听器。
-  -> 所以只有 SessionStart 登记的任务会被投递。Stop 与 UserPromptSubmit 跑在会话运行中，
-     登记了也接不住，这两个 hook 只发 systemMessage 提示，登记留给下一次会话。
+- **上游认领任务的条件**：createdBySessionId 等于当前活跃会话的 id。
+  对照实验：等于当前会话 → 认领；不存在的 id → 不认领；另一个真实存在的会话 id → 也不认领。
+  「租约已释放且项目匹配也能认领」这句没有对照实验支撑，代码里也不依赖它，别当依据。
+- **hook 与调度器启动的先后顺序没有定论**——复核一测到 hook 先跑完，复核二测到调度器先起，
+  取决于启动速度。所以链路不能建立在「本场会话接住自己写的任务」上：别的会话留下的未到期任务
+  由下一场会话接管（改 createdBySessionId、去掉上游认领时写的租约键）。
+  **只接管登记它的会话确实已经结束的那条**——判断依据是上游认领时写的租约进程号还在不在：
+  进程还在说明那个会话活着，它自己的调度器会认领并投递，不抢；进程没了才接过来。
+  没有租约进程号（还没被认领）时判不出来，按活着处理、不碰；那种任务到期时会被撤掉并告知用户。
+- 「createdByPid 一直是 null」是复核里的观察，不是定论（null 也可能只是还没被认领），
+  复核一第 3 问未验证——代码里按「未验证的观察」标注，别当结论用。
+- **一次性任务过期后不补跑**（官方文档）：到点的时刻没有活着的会话，提醒就永远发不出来。
+  判定过期一律按 cron 的到期时刻算，不按任务年龄算。
 - 一次性任务用 5 段 cron 表达，one-shot 命中判定要求「月/日/时/分」四项同时精确匹配，
   因此统一写成 "分 时 日 月 *"，并避开分钟数为 30 的倍数（官方文档：只有 :00 和 :30
   这两个整点/半点会提前最多 90 秒，不是所有 30 的倍数）。
@@ -43,7 +49,11 @@ DEFAULT_RECHECK_INTERVAL = 1800  # hook 复查节流间隔（秒）
 DEFAULT_REFRESH_INTERVAL = 60  # 后台刷新循环间隔（秒）。与状态栏的 refreshInterval 对齐：
 # 间隔越短，各 session 读到同一份快照的机会越大（读到不同快照就会显示差几个百分点）
 DEFAULT_REFRESH_IDLE_TIMEOUT = 7200  # 后台刷新进程空闲退出阈值（秒）
-STALE_TASK_MS = 24 * 3600 * 1000  # 其它会话遗留任务的清理阈值（24 小时）
+CRON_EXPIRE_GRACE_MS = 5 * 60 * 1000  # cron 命中后上游才投递，可能晚 60–90 秒，
+#                                       到期判定留五分钟宽限，免得把正在到点的任务当成死条目删掉
+ORPHAN_TASK_MS = 5 * 60 * 1000  # 还没被上游认领过（没有租约进程号）的任务，存在超过
+#                                  这这么久就当它的会话已经死了。owner 活着却一直没被认领
+#                                  最多也就几秒（调度器一起来就认领），所以这个阈值取几分钟是安全的
 HTTP_TIMEOUT = 8
 
 # 采样序列
@@ -553,6 +563,125 @@ def build_cron(reset_at_ms):
     return cron, target
 
 
+def cron_fire_at_ms(cron, created_at_ms):
+    """算一次性 cron 的到期时刻（epoch 毫秒）。
+
+    cron 形如 "分 时 日 月 *"，只有月/日/时/分四项，没有年份。年份从 createdAt 推：
+    先按 createdAt 所在的年拼出该时刻，若拼出来的时间早于 createdAt，说明这条任务
+    指向的是下一年（跨年登记），就顺延一年。
+
+    按本地时区解析，和 build_cron 里 datetime.fromtimestamp 的口径一致。
+    cron 解析不出来（不是五段、字段非数字、日期不存在）返回 None。
+    """
+    parts = str(cron or "").split()
+    if len(parts) != 5:
+        return None
+    try:
+        minute, hour, day, month = (int(p) for p in parts[:4])
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= minute <= 59 and 0 <= hour <= 23 and 1 <= day <= 31 and 1 <= month <= 12):
+        return None
+    if not isinstance(created_at_ms, (int, float)) or isinstance(created_at_ms, bool):
+        return None
+    created = datetime.fromtimestamp(created_at_ms / 1000.0)
+    # 比较按分钟：cron 只精确到分，createdAt 里多出来的秒数不该影响年份归属
+    created_minute = created.replace(second=0, microsecond=0)
+    try:
+        fire = datetime(created.year, month, day, hour, minute)
+        if fire <= created_minute:
+            # 跨年：cron 指向的月/日在 createdAt 之前，说明它在下一年的同一天
+            fire = datetime(created.year + 1, month, day, hour, minute)
+    except ValueError:
+        return None
+    return int(fire.timestamp() * 1000)
+
+
+def _proc_start_matches(pid, recorded):
+    """进程号还在，但它的启动时刻跟任务里记的对不上 → 进程号被系统回收后复用了。
+
+    上游记的 createdByProcStart 形如 "Sat Dec 19 13:12:28 2026"，是 UTC。
+    ps 的 lstart 默认本地时区，要用 TZ=UTC 才是同一个口径。
+    读不到就返回 None（判不出来，按「活着」处理）。
+    """
+    if not isinstance(recorded, str) or not recorded.strip():
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True, text=True,
+            env={**os.environ, "TZ": "UTC"},
+        )
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    current = out.stdout.strip()
+    if not current:
+        return None
+    return current == recorded.strip()
+
+
+def owner_session_alive(task, now_ms=None):
+    """登记这条任务的会话是不是还活着。
+
+    上游认领任务时会补上自己的进程号（createdByPid）与那个进程的启动时刻
+    （createdByProcStart，UTC，形如 "Sat Dec 19 13:12:28 2026"）。
+    两个字段一起才能判准：
+    - 进程号还在 **且** 启动时刻对得上 → 那个会话还活着，它的调度器会认领并投递，
+      不能抢。
+    - 进程号没了 → 会话已经结束，接过来。
+    - 进程号还在但启动时刻对不上 → 进程号被系统回收后复用给别的进程了，那个会话
+      其实早就结束了 → 按死了处理，接过来。
+    - 别的用户的进程 os.kill 会抛 PermissionError，那是「进程在、只是没权限」，
+      不能当成「进程没了」（那会往抢别人任务的方向偏）。
+
+    没有进程号（上游还没认领过）：判不出来。如果这条任务已经存在超过
+    ORPHAN_TASK_MS，那个会话多半在调度器认领它之前就死了 —— 这恰好是最常见的死法，
+    按死了处理、接过来。owner 活着却一直没被认领，最多也就几秒
+    （调度器一起来就认领），所以这个阈值取几分钟是安全的。
+    """
+    pid = task.get("createdByPid")
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        # 还没被认领过：存在够久就当 owner 已经死了
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        created = task.get("createdAt")
+        if not isinstance(created, (int, float)) or isinstance(created, bool):
+            return True  # 连创建时间都读不出来，判不了，按活着处理
+        # 存在超过阈值 → owner 大概已经死了（返回 False = 不活着）
+        return now_ms - created <= ORPHAN_TASK_MS
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False  # 进程确实没了
+    except PermissionError:
+        return True   # 进程在，只是没权限看
+    except OSError:
+        return True
+    # 进程在，但启动时刻对不上 → 进程号被回收后复用了
+    started = _proc_start_matches(pid, task.get("createdByProcStart"))
+    if started is None:
+        return True  # 读不到启动时刻，按活着处理（保守）
+    return started
+
+
+def cron_is_expired(cron, created_at_ms, now_ms):
+    """一次性 cron 是否已经过期（过期后上游不补跑，这条就是死条目）。
+
+    cron 命中的那一分钟内上游才可能投递，所以到期判定留一分钟宽限，
+    免得把正在到点的任务当成死条目删掉。
+    """
+    fire_at = cron_fire_at_ms(cron, created_at_ms)
+    if fire_at is None:
+        # 解析不出来不等于过期：没看懂它的到期时刻就别动它。
+        # （以前这里返回 True，会把看不懂 cron 的任务直接删掉。）
+        return False
+    return now_ms > fire_at + CRON_EXPIRE_GRACE_MS
+
+
 # --------------------------------------------------------------------------- 定时任务读写
 
 
@@ -607,8 +736,13 @@ def upsert_task(project_root, session_id, cron, prompt):
     """登记本插件的一次性任务，返回 (动作, 任务id)。
 
     动作取值：created / unchanged / failed。
-    幂等规则：本会话已登记过同一 cron 则保持不变；本会话的旧任务会被替换掉；
-    其它会话登记的任务只在明显过期后清理，避免影响仍在运行的会话。
+    幂等规则：
+    - 本会话已登记过同一 cron → 保持不变（unchanged）。
+    - 本会话的旧任务（cron 不同）→ 重建。
+    - 别的会话留下的同插件任务按 cron 到期时刻处理：到期的整条丢弃（一次性任务过期
+      不补跑，留着只是死条目）；没到期的接管——createdBySessionId 改成当前会话 id，
+      去掉上游认领时补的租约键。接管后 cron 与本次相同就直接用这条（unchanged），
+      避免同一个提醒响两次；cron 不同视为过期窗口，丢弃，由本次登记的那条取代。
     """
     path = tasks_file(project_root)
     now_ms = int(time.time() * 1000)
@@ -618,6 +752,9 @@ def upsert_task(project_root, session_id, cron, prompt):
             continue
         tasks = read_tasks(path)
         keep = []
+        others = []
+        dirty = False
+        unchanged_id = None
         for task in tasks:
             if not (isinstance(task, dict) and task.get("plugin") == PLUGIN_NAME):
                 keep.append(task)
@@ -625,13 +762,59 @@ def upsert_task(project_root, session_id, cron, prompt):
             owner = task.get("createdBySessionId")
             same_owner = (owner == session_id) or (not session_id and not owner)
             if same_owner:
-                if task.get("cron") == cron and not task.get("recurring"):
-                    return "unchanged", task.get("id")
-                continue  # 本会话的旧任务，重建
-            created = task.get("createdAt")
-            if isinstance(created, (int, float)) and now_ms - created > STALE_TASK_MS:
-                continue  # 别的会话留下的过期任务
+                if (task.get("cron") == cron and not task.get("recurring")
+                        and unchanged_id is None):
+                    unchanged_id = task.get("id")
+                    keep.append(task)
+                else:
+                    dirty = True  # 本会话的旧任务（或重复），重建
+                continue
+            others.append(task)
+        for task in others:
+            if cron_is_expired(task.get("cron"), task.get("createdAt"), now_ms):
+                dirty = True  # 已到期：过期不补跑，留着只是死条目
+                continue
+            if owner_session_alive(task, now_ms):
+                # 登记它的会话还活着，它自己的调度器会认领并投递 —— 不抢。
+                if task.get("cron") != cron or not session_id:
+                    # cron 不同 = 过期窗口；没有 session id = 接不了管（认领要看会话 id）。
+                    # 两种都由本次登记的那条取代。
+                    dirty = True
+                    continue
+                if unchanged_id is not None:
+                    dirty = True  # 同 cron 已有，别让同一个提醒响两次
+                    continue
+                keep.append(task)  # 同 cron、归属还活着：沿用它，不再登记第二条
+                unchanged_id = task.get("id")
+                continue
+            # 登记它的会话已经结束，没人能投递给 —— 接过来。到期时刻还没到，
+            # 接过来才有机会响。
+            if task.get("cron") != cron or not session_id:
+                # cron 不同 = 过期窗口（窗口重置时刻挪了）；没有 session id = 接不了管
+                #（上游认领看的是会话 id）。两种都由本次登记的那条取代。
+                dirty = True
+                continue
+            if unchanged_id is not None:
+                dirty = True  # 同 cron 已有，别让同一个提醒响两次
+                continue
+            # 接管：createdBySessionId 换成当前会话（上游认领的第一条件），
+            # 删掉上游认领时补的租约键——那是它自己的凭据，留着会让「谁持有租约」变含糊。
+            task = dict(task)
+            task["createdBySessionId"] = session_id
+            task.pop("createdByPid", None)
+            task.pop("createdByProcStart", None)
             keep.append(task)
+            unchanged_id = task.get("id")
+            dirty = True
+        if unchanged_id is not None:
+            # 本会话已登记过同一 cron（或是刚接管的）：不新建，只在必要时把文件落盘。
+            if dirty:
+                try:
+                    write_tasks(path, keep)
+                except Exception:
+                    time.sleep(0.3)
+                    continue
+            return "unchanged", unchanged_id
         task = {
             "id": secrets.token_hex(4),
             "cron": cron,
@@ -750,6 +933,28 @@ def withdraw_task(project_root, session_id, task_id):
             continue
         return True
     return False
+
+
+def withdraw_expired_tasks(project_root, session_id=""):
+    """撤掉本项目里已经到期的同插件任务，返回撤掉了几条。
+
+    一次性任务过了点上游不补跑（官方文档），这些条目留着只是死条目。
+    只动 plugin == PLUGIN_NAME 的任务，别人的任务不碰。
+    """
+    path = tasks_file(project_root)
+    now_ms = int(time.time() * 1000)
+    try:
+        expired = [t.get("id") for t in read_tasks(path)
+                   if isinstance(t, dict)
+                   and t.get("plugin") == PLUGIN_NAME
+                   and cron_is_expired(t.get("cron"), t.get("createdAt"), now_ms)]
+    except Exception:
+        return 0
+    removed = 0
+    for task_id in expired:
+        if withdraw_task(project_root, session_id, task_id):
+            removed += 1
+    return removed
 
 
 def _same_project(created_in, project_root):
@@ -1347,17 +1552,26 @@ def main():
     near_limit = will_exhaust or remaining <= threshold or info.get("exhausted")
 
     if not near_limit:
-        # 额度不会耗尽（或已恢复）：撤销本会话登记的提醒任务，并清掉记录。
-        # 不撤销的话，那个任务到点还会触发，提醒用户「额度可以恢复了」——而额度早就好了。
+        # 额度不会耗尽（或已恢复）。先撤掉已经到期的同插件任务：一次性任务过期不补跑，
+        # 留着只是死条目，而且用户等的那条提醒永远不会有——所以撤掉时要把当前额度告诉他。
+        stale = withdraw_expired_tasks(project_root, session_id)
+        # 本会话登记的提醒任务同样撤销。不撤销的话，那个任务到点还会触发，
+        # 提醒用户「额度可以恢复了」——而额度早就好了。
         mine = _session_task(hook_state, project_root, session_id)
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
             _forget_session_task(hook_state, project_root, session_id)
             write_hook_state(hook_state)
-            if event == "Stop":
-                message = "%s %s。%s" % (MARKER, describe_quota(info), reason)
-                sys.stderr.write(message + "\n")
-                emit_hook_message(message)
+        if stale:
+            message = ("%s %s。之前登记的定时提醒已过期未触发，已撤销；"
+                       "额度现在可用，可以继续之前中断的任务。"
+                       % (MARKER, describe_quota(info)))
+            sys.stderr.write(message + "\n")
+            emit_hook_message(message)
+        elif mine and event == "Stop":
+            message = "%s %s。%s" % (MARKER, describe_quota(info), reason)
+            sys.stderr.write(message + "\n")
+            emit_hook_message(message)
         return 0
 
     if not reset_at:
@@ -1378,8 +1592,9 @@ def main():
 
     if event == "Stop":
         # Stop 跑在会话运行中，此时写进任务文件的任务接不住：Claude Code 的调度器
-        # 只在会话启动时任务文件非空才挂上，运行中写入的任务不会被接管
-        # （实测 createdByPid 一直是 null，到点也不 fire）。
+        # 只在会话启动时任务文件非空才挂上，运行中写入的任务不会被接管。
+        # 「createdByPid 一直是 null」只是复核里的观察，不是定论（null 也可能只是还没被认领），
+        # 复核一第 3 问尚未验证——这里按观察处理，不当结论用。
         # 所以这里只提示，登记留到下一次会话开始——那时调度器会读到这个任务。
         if mine:
             # 本会话已经登记过任务了（SessionStart 时登记的），那条会被调度器接管，
@@ -1419,9 +1634,12 @@ def main():
         withdraw_task(project_root, session_id, mine.get("id"))
 
     action, task_id = upsert_task(project_root, session_id, cron, prompt)
-    if action == "created":
+    if action in ("created", "unchanged"):
+        # unchanged 也要记：接管走的是 unchanged，不记进 hook-state 的话，
+        # 额度恢复时 withdraw_task 找不到这条，用户会在额度早就好了之后还被提醒一次。
         _remember_session_task(hook_state, project_root, session_id, task_id, cron)
         write_hook_state(hook_state)
+    if action == "created":
         message = (
             "%s 5 小时限额接近耗尽：%s（%s）。已登记定时任务 %s，将于 %s 自动提醒你确认额度是否恢复。"
             % (MARKER, describe_quota(info), reason, task_id, target.strftime("%Y-%m-%d %H:%M:%S"))
