@@ -5,9 +5,11 @@
 """
 import contextlib
 import importlib.util
+import inspect
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1255,6 +1257,60 @@ class CommandLineTest(unittest.TestCase):
             code, out, err = self.run_cli([flag])
             self.assertEqual(code, 0, "%s 被当成未知参数挡掉了" % flag)
         code, out, err = self.run_cli(["--decisions", "--limit", "5"])
+        self.assertEqual(code, 0)
+
+    def test_check_command_still_works(self):
+        # /quota 命令的入口。query_quota 换成假的，不联网；cwd 挪到临时目录，
+        # 免得它去列本仓库的定时任务。
+        backup = qs.query_quota
+        self.addCleanup(setattr, qs, "query_quota", backup)
+        qs.query_quota = lambda env: (
+            {"provider": "minimax", "label": "测试套餐",
+             "remaining_percent": 42.0, "exhausted": False,
+             "reset_at": int((time.time() + 3600) * 1000),
+             "weekly_remaining_percent": 80.0,
+             "weekly_reset_at": int((time.time() + 3 * 86400) * 1000)},
+            "minimax", None)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        code, out, err = self.run_cli(["--check"])
+        self.assertEqual(code, 0)
+        self.assertIn("测试套餐", out)
+
+    def test_decisions_filters_still_work(self):
+        code, out, err = self.run_cli(
+            ["--decisions", "--session", "x", "--project", "y", "--minutes", "5", "--json"])
+        self.assertEqual(code, 0)
+
+    def test_every_flag_the_plugin_passes_itself_is_known(self):
+        # 插件自己调用自己时用的参数必须都在 KNOWN_FLAGS 里。漏一个，那条调用
+        # 就被参数校验打成「未知参数」而静默失效：/quota 命令、状态栏、后台刷新、
+        # 三个 hook 入口、判定日志的过滤参数。参数直接从调用处扫出来，
+        # 以后新增调用用了没登记的参数，这里会红。
+        root = os.path.dirname(HERE)
+        used = set()
+        for rel in ("hooks/hooks.json", "commands/quota.md", "scripts/statusline.sh"):
+            with open(os.path.join(root, rel), "r", encoding="utf-8") as fh:
+                used.update(re.findall(r"--[a-z][a-z0-9-]*", fh.read()))
+        used.update(re.findall(r'"(--[a-z][a-z0-9-]*)"', inspect.getsource(qs.start_refresher)))
+        used.update(re.findall(r'arg == "(--[a-z][a-z0-9-]*)"', inspect.getsource(qs.decisions_command)))
+        self.assertIn("--check", used, "没扫到 /quota 的入口参数，扫描写错了")
+        self.assertIn("--refresh-loop", used, "没扫到后台刷新的参数，扫描写错了")
+        self.assertIn("--minutes", used, "没扫到判定日志的过滤参数，扫描写错了")
+        for flag in sorted(used):
+            self.assertIn(flag, qs.KNOWN_FLAGS, "%s 被插件自己调用，却不在 KNOWN_FLAGS 里" % flag)
+
+    def test_single_dash_typo_is_rejected_too(self):
+        # 只认 --xxx 的话，-help 这种笔误还是会掉进 hook 分支跑一遍 SessionStart。
+        code, out, err = self.run_cli(["-help"])
+        self.assertEqual(code, 2)
+        self.assertIn("-help", err)
+        self.assertEqual(self.data_files(), [], "单个横线的笔误也不该跑 hook")
+
+    def test_numeric_value_is_not_mistaken_for_a_flag(self):
+        # --minutes -5 的值是 -5，不是选项。
+        code, out, err = self.run_cli(["--decisions", "--minutes", "-5"])
         self.assertEqual(code, 0)
 
 

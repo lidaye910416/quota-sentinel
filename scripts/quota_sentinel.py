@@ -75,14 +75,30 @@ USAGE = """\
       --version        打印插件版本
 """
 
-# 认识的参数。出现在这里面的参数之外的 --xxx 一律当错处理：
+# 认识的参数。不在这里面的、长得像选项的参数一律当错处理：
 # 掉进 hook 分支会把 stdin 读空、把判定当 SessionStart 跑一遍，
 # 顺带写状态、记采样、登记定时任务——一个打错的参数不该有这些副作用。
 KNOWN_FLAGS = frozenset({
     "--check", "--decisions", "--statusline", "--quota-only", "--refresh-loop",
     "--session-start", "--prompt-submit", "--stop",
     "--limit", "--session", "--project", "--minutes", "--json",
+    "-h", "--help", "--version",
 })
+
+
+def _looks_like_flag(arg):
+    """这个参数是不是「用户想写选项」：以 - 开头，又不是数字。
+
+    只认 --xxx 的话，-help 这种单个横线的笔误还是会掉进 hook 分支，
+    照样跑一遍 SessionStart。数字要放行：--minutes -5 的值是 -5，不是选项。
+    """
+    if not arg.startswith("-") or arg == "-":
+        return False
+    try:
+        float(arg)
+        return False
+    except ValueError:
+        return True
 
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
@@ -1974,8 +1990,8 @@ def main():
     if "--version" in sys.argv:
         sys.stdout.write("%s %s\n" % (PLUGIN_NAME, plugin_version()))
         return 0
-    unknown = [arg for arg in sys.argv
-               if arg.startswith("--") and arg not in KNOWN_FLAGS]
+    unknown = [arg for arg in sys.argv[1:]
+               if _looks_like_flag(arg) and arg not in KNOWN_FLAGS]
     if unknown:
         sys.stderr.write("未知参数：%s\n\n" % " ".join(unknown))
         sys.stderr.write(USAGE)
