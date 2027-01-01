@@ -559,6 +559,23 @@ class SessionStateTest(unittest.TestCase):
                 "createdAt": int((time.time() - 3600) * 1000)}
         self.assertFalse(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
 
+    def test_dead_owner_with_fresh_task_is_still_dead(self):
+        # 会话自己记着的进程号已经没了：就算任务刚登记不到五分钟，也按死了处理。
+        # 以前这里会退回时间阈值说「还活着」，死会话的任务就没人接，提醒丢了。
+        qs.write_session_state(self.root, "dead-session", {"pid": 999999, "started": "x"})
+        task = {"createdBySessionId": "dead-session", "createdInProject": self.root,
+                "createdAt": int(time.time() * 1000)}
+        self.assertFalse(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+
+    def test_owner_without_state_falls_back_to_age(self):
+        # 会话没留状态（判不出来）：退回时间阈值，刚登记的当活着
+        task = {"createdBySessionId": "unknown-session", "createdInProject": self.root,
+                "createdAt": int(time.time() * 1000)}
+        self.assertTrue(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+        old = {"createdBySessionId": "unknown-session", "createdInProject": self.root,
+               "createdAt": int((time.time() - 3600) * 1000)}
+        self.assertFalse(qs.owner_session_alive(old, int(time.time() * 1000), self.root))
+
     def test_fresh_task_without_lease_keys_kept(self):
         # 刚写进去还没被认领：留着
         task = {"createdBySessionId": "someone", "createdInProject": self.root,

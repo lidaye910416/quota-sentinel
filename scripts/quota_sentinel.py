@@ -945,9 +945,14 @@ def owner_session_alive(task, now_ms=None, project_root=None):
     if not isinstance(pid, int) or isinstance(pid, bool):
         owner = task.get("createdBySessionId")
         proj = project_root or task.get("createdInProject")
-        if owner and proj and session_alive(proj, owner):
-            return True
-        # 查不出来：存在够久就当 owner 已经死了
+        if owner and proj:
+            state = read_session_state(proj, owner)
+            if state.get("pid"):
+                # 会话自己记着主进程号：它在就活着，它没了就是没了。
+                # 判出来「没了」就别再退回时间阈值——任务刚登记不到五分钟，
+                # 阈值会说「还活着」，于是死会话的任务没人接，提醒就丢了。
+                return _pid_alive(state.get("pid"), state.get("started"))
+        # 查不出来（会话没留状态）：存在够久就当 owner 已经死了
         if now_ms is None:
             now_ms = int(time.time() * 1000)
         created = task.get("createdAt")
