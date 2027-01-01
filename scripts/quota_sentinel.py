@@ -960,7 +960,14 @@ def owner_session_alive(task, now_ms=None, project_root=None):
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False  # 进程确实没了
+        # 进程没了。但会话可能只是被恢复过：恢复会起一个新进程，任务上记的
+        # 那个进程号就过期了。先看会话自己记着的最新进程号——会话还活着就不能
+        # 把它的任务当孤儿撤掉（撤了提醒就丢了）。
+        owner = task.get("createdBySessionId")
+        proj = project_root or task.get("createdInProject")
+        if owner and proj and session_alive(proj, owner):
+            return True
+        return False  # 会话确实也没了
     except PermissionError:
         return True   # 进程在，只是没权限看
     except OSError:
@@ -1252,10 +1259,16 @@ def _session_task(state):
 
 def _remember_session_task(state, task_id, cron):
     state["task"] = {"id": task_id, "cron": cron}
+    # 记下「这个会话登记过提醒」。
+    # 上游可能把提醒投给别的会话去（同项目根目录下几个会话共用一个任务文件），
+    # 也可能先把它消费掉——不管怎样，额度恢复时本会话要自己把这句话说出来，
+    # 不能指望上游把提示送到对的人手里。
+    state["reminded_cron"] = cron
 
 
 def _forget_session_task(state):
     state.pop("task", None)
+    state.pop("reminded_cron", None)
 
 
 def _prune_session_task(state, project_root):
@@ -1271,7 +1284,9 @@ def _prune_session_task(state, project_root):
                 if isinstance(t, dict))
     if entry.get("id") in alive:
         return False
-    _forget_session_task(state)
+    # 只清任务记录。「登记过提醒」那个标记要留着：任务被上游消费掉或者投给别的
+    # 会话去了，正是最需要本会话自己说一声的时候。
+    state.pop("task", None)
     return True
 
 
@@ -2066,8 +2081,12 @@ def main():
         # 本会话登记的提醒任务同样撤销。不撤销的话，那个任务到点还会触发，
         # 提醒用户「额度可以恢复了」——而额度早就好了。
         mine = _session_task(session_state)
+        # 本会话登记过提醒没有：上游可能已经把提醒投给别的会话，也可能先把它
+        # 消费掉了。额度恢复时本会话要自己说一声，不能指望上游送到对的人手里。
+        had_reminder = bool(session_state.get("reminded_cron"))
         if mine:
             withdraw_task(project_root, session_id, mine.get("id"))
+        if mine or had_reminder:
             _forget_session_task(session_state)
         # 别的会话留下、而那个会话已经结束的任务：没人会认领它，也没人会撤它。
         # 额度都恢复了，这些就是过时的死条目，一并撤掉。
@@ -2075,9 +2094,15 @@ def main():
         write_session_state(project_root, session_id, session_state)
         record(action="额度充足，没登记提醒", quota=quota_info, rate=rate_info,
                prediction=will_exhaust, reason=reason,
-               withdrawn={"过期": stale, "死会话的": orphans},
+               withdrawn={"过期": stale, "死会话的": orphans, "本会话登记过": had_reminder},
                task={"id": (mine or {}).get("id")})
-        if stale or orphans:
+        if had_reminder:
+            message = ("%s %s。你之前登记过一条「额度恢复」的提醒，现在额度已经恢复，"
+                       "可以继续之前中断的任务。"
+                       % (MARKER, describe_quota(info)))
+            sys.stderr.write(message + "\n")
+            emit_hook_message(message)
+        elif stale or orphans:
             message = ("%s %s。之前的定时提醒已经用不上了（过期未触发，或者登记它的会话"
                        "已经结束），已撤销；额度现在可用，可以继续之前中断的任务。"
                        % (MARKER, describe_quota(info)))
