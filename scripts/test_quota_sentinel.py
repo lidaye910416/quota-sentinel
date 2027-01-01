@@ -1052,5 +1052,75 @@ class DecisionLogTest(unittest.TestCase):
         self.assertIn("速率=", line)
 
 
+class CommandLineTest(unittest.TestCase):
+    """命令行参数：打错的参数不能掉进 hook 分支。
+
+    掉进去的后果不只是「没输出」：hook 分支会把 stdin 读空当成一次 SessionStart，
+    于是写状态、记采样、起后台刷新进程、可能还登记一条定时任务。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="quota-sentinel-cli-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.data_dir = os.path.join(self.tmp, "data")
+        self.env_backup = dict(os.environ)
+        os.environ["QUOTA_SENTINEL_DATA_DIR"] = self.data_dir
+        os.environ["QUOTA_SENTINEL_SNAPSHOT_PATH"] = os.path.join(self.tmp, "snapshot.json")
+        os.environ["QUOTA_SENTINEL_NO_REFRESHER"] = "1"
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+
+    def run_cli(self, argv, stdin=None):
+        argv_backup, stdin_backup = sys.argv, sys.stdin
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["quota_sentinel.py"] + argv
+            sys.stdin = stdin if stdin is not None else io.StringIO("")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = qs.main()
+        finally:
+            sys.argv, sys.stdin = argv_backup, stdin_backup
+        return code, out.getvalue(), err.getvalue()
+
+    def data_files(self):
+        if not os.path.isdir(self.data_dir):
+            return []
+        return sorted(os.listdir(self.data_dir))
+
+    def test_help_prints_usage_without_reading_stdin(self):
+        class ExplodingStdin(io.StringIO):
+            def read(self, *args, **kwargs):
+                raise AssertionError("读了 stdin：--help 不该等输入")
+
+        code, out, err = self.run_cli(["--help"], ExplodingStdin())
+        self.assertEqual(code, 0)
+        self.assertIn("--check", out)
+        self.assertIn("--decisions", out)
+        self.assertEqual(err, "")
+        self.assertEqual(self.data_files(), [], "查用法不该留下任何状态")
+
+    def test_unknown_flag_is_rejected_instead_of_running_the_hook(self):
+        code, out, err = self.run_cli(["--nope"])
+        self.assertEqual(code, 2)
+        self.assertIn("--nope", err)
+        self.assertEqual(self.data_files(), [], "认不出的参数不该跑 hook")
+
+    def test_version_prints_the_plugin_version(self):
+        code, out, err = self.run_cli(["--version"])
+        self.assertEqual(code, 0)
+        self.assertIn(qs.PLUGIN_NAME, out)
+
+    def test_known_flags_still_work(self):
+        # 加了参数校验之后，别把正常用法挡在门外。
+        for flag in ("--quota-only", "--statusline"):
+            code, out, err = self.run_cli([flag])
+            self.assertEqual(code, 0, "%s 被当成未知参数挡掉了" % flag)
+        code, out, err = self.run_cli(["--decisions", "--limit", "5"])
+        self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

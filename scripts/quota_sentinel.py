@@ -59,6 +59,31 @@ from datetime import datetime, timedelta
 PLUGIN_NAME = "quota-sentinel@quota-sentinel"
 MARKER = "[quota-sentinel]"
 
+# 命令行用法。hook 入口那几个是 Claude Code 调的，用户一般用不到。
+USAGE = """\
+用法：quota_sentinel.py [选项]
+
+  --check              查一次额度并打印（5 小时窗口与一周窗口）
+  --decisions          打印判定日志（可搭配 --limit/--session/--project/--minutes/--json）
+  --statusline         打印状态栏用的配额串
+  --quota-only         同 --statusline
+  --refresh-loop       前台跑刷新循环（插件内部用）
+  --session-start      SessionStart hook 入口
+  --prompt-submit      UserPromptSubmit hook 入口
+  --stop               Stop hook 入口
+  -h, --help           打印这段用法
+      --version        打印插件版本
+"""
+
+# 认识的参数。出现在这里面的参数之外的 --xxx 一律当错处理：
+# 掉进 hook 分支会把 stdin 读空、把判定当 SessionStart 跑一遍，
+# 顺带写状态、记采样、登记定时任务——一个打错的参数不该有这些副作用。
+KNOWN_FLAGS = frozenset({
+    "--check", "--decisions", "--statusline", "--quota-only", "--refresh-loop",
+    "--session-start", "--prompt-submit", "--stop",
+    "--limit", "--session", "--project", "--minutes", "--json",
+})
+
 DEFAULT_THRESHOLD_PERCENT = 20.0  # 5 小时桶剩余百分比 ≤ 该值即判定「快到期」
 DEFAULT_MIN_LEAD_SECONDS = 180  # 距恢复时刻不足该秒数则本轮不登记
 DEFAULT_RECHECK_INTERVAL = 1800  # hook 复查节流间隔（秒）
@@ -1910,7 +1935,31 @@ def start_refresher():
                 pass
 
 
+def plugin_version():
+    """从插件清单读版本号；读不到就当未知。"""
+    manifest = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            ".claude-plugin", "plugin.json")
+    try:
+        with open(manifest, "r", encoding="utf-8") as fh:
+            return json.load(fh).get("version") or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def main():
+    if "-h" in sys.argv or "--help" in sys.argv:
+        # 用法得先打出来再谈别的：help 不该去读 stdin，更不该跑一遍 hook。
+        sys.stdout.write(USAGE)
+        return 0
+    if "--version" in sys.argv:
+        sys.stdout.write("%s %s\n" % (PLUGIN_NAME, plugin_version()))
+        return 0
+    unknown = [arg for arg in sys.argv
+               if arg.startswith("--") and arg not in KNOWN_FLAGS]
+    if unknown:
+        sys.stderr.write("未知参数：%s\n\n" % " ".join(unknown))
+        sys.stderr.write(USAGE)
+        return 2
     if "--check" in sys.argv:
         return check_command()
     if "--decisions" in sys.argv:

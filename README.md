@@ -151,6 +151,12 @@ MiniMax 编程套餐（国内）：
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --check
 ```
 
+脚本的全部选项：
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/quota_sentinel.py" --help
+```
+
 ## 二之二、判定日志：查「这次为什么没登记提醒」
 
 插件每跑一次 hook，就把这一次的判定过程记一条：额度多少、速率怎么算的、预测会不会耗尽、
