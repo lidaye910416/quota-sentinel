@@ -43,7 +43,7 @@ fix(quota-sentinel): 额度恢复后撤销提醒任务
 python3 -m py_compile scripts/quota_sentinel.py
 bash -n scripts/statusline.sh
 
-# 速率计算与耗尽预测的自检（66 条断言，纯 stdlib 不联网）
+# 速率计算与耗尽预测的自检（72 条断言，纯 stdlib 不联网）
 python3 scripts/test_quota_sentinel.py
 
 # 真实配额查询（需要本机有第三方套餐的 token）

@@ -559,6 +559,23 @@ class SessionStateTest(unittest.TestCase):
                 "createdAt": int((time.time() - 3600) * 1000)}
         self.assertFalse(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
 
+    def test_dead_owner_with_fresh_task_is_still_dead(self):
+        # 会话自己记着的进程号已经没了：就算任务刚登记不到五分钟，也按死了处理。
+        # 以前这里会退回时间阈值说「还活着」，死会话的任务就没人接，提醒丢了。
+        qs.write_session_state(self.root, "dead-session", {"pid": 999999, "started": "x"})
+        task = {"createdBySessionId": "dead-session", "createdInProject": self.root,
+                "createdAt": int(time.time() * 1000)}
+        self.assertFalse(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+
+    def test_owner_without_state_falls_back_to_age(self):
+        # 会话没留状态（判不出来）：退回时间阈值，刚登记的当活着
+        task = {"createdBySessionId": "unknown-session", "createdInProject": self.root,
+                "createdAt": int(time.time() * 1000)}
+        self.assertTrue(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+        old = {"createdBySessionId": "unknown-session", "createdInProject": self.root,
+               "createdAt": int((time.time() - 3600) * 1000)}
+        self.assertFalse(qs.owner_session_alive(old, int(time.time() * 1000), self.root))
+
     def test_fresh_task_without_lease_keys_kept(self):
         # 刚写进去还没被认领：留着
         task = {"createdBySessionId": "someone", "createdInProject": self.root,
@@ -1050,6 +1067,125 @@ class DecisionLogTest(unittest.TestCase):
         self.assertIn("5h=90", line)
         self.assertIn("动作=", line)
         self.assertIn("速率=", line)
+
+
+class ResumedSessionTest(unittest.TestCase):
+    """会话被恢复过之后的两种判定。
+
+    恢复会起一个新进程，任务上记的那个租约进程号就过期了——
+    光看它会把活着的会话当成死的，提醒就被当成孤儿撤掉了。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="quota-sentinel-resumed-")
+        self.root = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(self.root, ".claude"), exist_ok=True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env_backup = dict(os.environ)
+        os.environ["QUOTA_SENTINEL_DATA_DIR"] = os.path.join(self.tmp, "data")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+
+    def task(self, pid, session_id):
+        return {"id": "t1", "cron": "59 23 31 12 *", "prompt": "旧提示",
+                "createdAt": int((time.time() - 600) * 1000),
+                "createdInProject": self.root, "plugin": qs.PLUGIN_NAME,
+                "createdBySessionId": session_id,
+                "createdByPid": pid, "createdByProcStart": "Sat Dec 19 13:12:28 2026"}
+
+    def test_live_session_with_stale_lease_is_not_dead(self):
+        # 任务上的租约进程号没了，但会话自己记着的最新进程号还在 → 会话活着
+        qs.write_session_state(self.root, "sess-live",
+                               {"pid": os.getpid(), "started": qs._proc_start_of(os.getpid())})
+        task = self.task(999999, "sess-live")
+        self.assertTrue(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+
+    def test_dead_session_with_stale_lease_is_dead(self):
+        # 会话自己记着的进程号也没了 → 确实死了
+        qs.write_session_state(self.root, "sess-dead", {"pid": 999998, "started": "x"})
+        task = self.task(999999, "sess-dead")
+        self.assertFalse(qs.owner_session_alive(task, int(time.time() * 1000), self.root))
+
+
+class RecoveryNoticeTest(unittest.TestCase):
+    """额度恢复时，本会话自己要把「可以继续了」说出来。
+
+    上游可能把提醒投给别的会话去，也可能先把它消费掉了——
+    不能只指望上游把提示送到对的人手里。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="quota-sentinel-notice-")
+        self.root = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(self.root, ".claude"), exist_ok=True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env_backup = dict(os.environ)
+        os.environ["QUOTA_SENTINEL_DATA_DIR"] = os.path.join(self.tmp, "data")
+        os.environ["QUOTA_SENTINEL_SNAPSHOT_PATH"] = os.path.join(self.tmp, "snapshot.json")
+        os.environ["QUOTA_SENTINEL_NO_REFRESHER"] = "1"
+        self.addCleanup(self._restore_env)
+        self.quota_backup = qs.query_quota
+        self.addCleanup(self._restore_quota)
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+
+    def _restore_quota(self):
+        qs.query_quota = self.quota_backup
+
+    def fake_quota(self, remaining):
+        def _query(env):
+            return ({"provider": "minimax", "label": "测试套餐",
+                     "remaining_percent": remaining, "exhausted": remaining <= 0,
+                     "reset_at": int((time.time() + 3600) * 1000),
+                     "window_start": int((time.time() - 3600) * 1000),
+                     "weekly_remaining_percent": 80.0,
+                     "weekly_reset_at": int((time.time() + 3 * 86400) * 1000),
+                     "weekly_exhausted": False}, "minimax", None)
+        return _query
+
+    def run_hook(self, event, session_id, quota):
+        flag = {"SessionStart": "--session-start",
+                "UserPromptSubmit": "--prompt-submit",
+                "Stop": "--stop"}[event]
+        payload = {"hook_event_name": event, "session_id": session_id, "cwd": self.root}
+        argv, stdin = sys.argv, sys.stdin
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["quota_sentinel.py", flag]
+            sys.stdin = io.StringIO(json.dumps(payload))
+            qs.query_quota = quota
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                qs.main()
+        finally:
+            sys.argv, sys.stdin = argv, stdin
+        return out.getvalue(), err.getvalue()
+
+    def test_notice_when_task_was_taken_by_someone_else(self):
+        reset_at = int((time.time() + 3600) * 1000)
+        self.run_hook("SessionStart", "sess-n1", self.fake_quota(5.0))
+        state = qs.read_session_state(self.root, "sess-n1")
+        self.assertTrue(state.get("reminded_cron"), "登记了提醒就该记下来")
+        # 上游把任务消费掉了（或者投给了别的会话）：文件里没了
+        path = os.path.join(self.root, ".claude", "scheduled_tasks.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"tasks": []}, fh)
+        # 额度恢复了：本会话要自己说一声
+        out, _ = self.run_hook("UserPromptSubmit", "sess-n1", self.fake_quota(95.0))
+        self.assertIn("你之前登记过一条", out)
+        # 说完就清掉标记，不重复说
+        self.assertFalse(qs.read_session_state(self.root, "sess-n1").get("reminded_cron"))
+        out2, _ = self.run_hook("UserPromptSubmit", "sess-n1", self.fake_quota(95.0))
+        self.assertNotIn("你之前登记过一条", out2)
+
+    def test_no_notice_without_registered_reminder(self):
+        # 没登记过提醒就别啰嗦
+        out, _ = self.run_hook("UserPromptSubmit", "sess-n2", self.fake_quota(95.0))
+        self.assertNotIn("可以继续之前中断的任务", out)
 
 
 class CommandLineTest(unittest.TestCase):
